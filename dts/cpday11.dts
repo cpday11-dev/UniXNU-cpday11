@@ -1,0 +1,92 @@
+/dts-v1/;
+/include/ "mt6789.dtsi"
+
+/*
+ * Coolpad CPDAY11 (MediaTek MT6789 / Helio G99) hardware device tree for UniXNU.
+ *
+ * Verified against live hardware dump (live_lk_fdt.dts, /proc/iomem,
+ * edk2/Mu-Silicium/Platforms/Coolpad/cpday11Pkg/Library/MemoryMapLib/MemoryMapLib.c):
+ *   - 12 GiB LPDDR4X DRAM: 0x40000000 .. 0x33FFFFFFF (size 0x300000000)
+ *   - Framebuffer (Ilitek IL79505A MIPI-DSI, DISP_OVL0/OVL0_2L):
+ *       base   = 0xFF580000, reserved = 0xA70000 (vramSize = 0xA00000)
+ *       width  = 720, height = 1158, stride = 736 px (2944 B = 0xB80), 32 bpp BGRA
+ *       quirk  = DISP_OVL0 active per-pixel alpha (ARGB8888); software must force Alpha=0xFF
+ *   - Panic log (pstore/ramoops): 0x48090000 (size 0xE0000, AP-writable, no EMI-MPU lock)
+ *   - Contiguous EfiConventionalMemory windows (zero overlap with 28 LK reserved mblocks):
+ *       >4 GiB: 0x1C0000000..0x33FFEFFFF (~6.0 GiB), 0x100000000..0x1BFFEFFFF (~3.0 GiB)
+ *       <4 GiB: 0x5A640000..0x7EFFFFFF (~585 MiB), 0xA0000000..0xBDFFFFFF (480 MiB)
+ */
+/ {
+    model = "Coolpad CPDAY11 (MT6789)";
+    compatible = "coolpad,cpday11", "mediatek,mt6789";
+
+    memory@40000000 {
+        device_type = "memory";
+        reg = <0 0x40000000 3 0x00000000>;
+    };
+
+    chosen {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        framebuffer@ff580000 {
+            compatible = "simple-framebuffer";
+            reg = <0 0xff580000 0 0x00a70000>;
+            width = <720>;
+            height = <1158>;
+            stride = <2944>;
+            format = "a8r8g8b8";
+        };
+    };
+
+    /*
+     * Document key LK / EMI-MPU reserved regions from live_lk_fdt.dts so hardware.dtb
+     * records the board carveouts alongside the generated ADT (/chosen, /pram).
+     * DarwinBoot reads live EfiReservedMemoryType directly from UEFI GetMemoryMap().
+     */
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        aee_debug_kinfo@48080000 {
+            reg = <0 0x48080000 0 0x10000>;
+            no-map;
+        };
+
+        pstore@48090000 {
+            reg = <0 0x48090000 0 0xe0000>;
+            no-map;
+        };
+
+        minirdump@48170000 {
+            reg = <0 0x48170000 0 0x10000>;
+            no-map;
+        };
+
+        bl31@48200000 {
+            reg = <0 0x48200000 0 0x200000>;
+            no-map;
+        };
+
+        tee_secmem@bf600000 {
+            reg = <0 0xbf600000 0 0x800000>;
+            no-map;
+        };
+
+        framebuffer_reserved@ff580000 {
+            reg = <0 0xff580000 0 0xa70000>;
+        };
+
+        dramc_rk0@1bfff0000 {
+            reg = <0x1 0xbfff0000 0 0x10000>;
+            no-map;
+        };
+
+        dramc_rk1@33fff0000 {
+            reg = <0x3 0x3fff0000 0 0x10000>;
+            no-map;
+        };
+    };
+};

@@ -1,0 +1,122 @@
+schema_version = 2
+
+[board]
+name = "cpday11"
+soc = "MT6789"
+soc_source = "mt6789"
+os_profile = "ipados-17.7.11-21H461"
+description = "Coolpad CPDAY11 (MediaTek MT6789 / Helio G99, 12 GiB RAM, 720x1158 IL79505A DSI, Samsung UFS 2.2) UniXNU port"
+kit = "cpday11"
+
+[arch]
+# MT6789 (Cortex-A55 + Cortex-A76) runs iPadOS 17.7.11 arm64 with native 4 KiB pages.
+page_size = 4096
+
+[components]
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "SoftwareAES",
+  "XnuPrelink",
+  "DarwinBoot",
+]
+
+[kernel]
+defconfig = "cpday11_defconfig"
+config_fragments = [
+  "arch:configs/common.config",
+  "soc:configs/mt6789.config",
+  "os:configs/ipados.config",
+]
+patch_series = [
+  "arch:patches/xnu/series",
+  "soc:patches/xnu/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu/series",
+]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "component:SoftwareAES",
+  "build-software-aes-bindings.py",
+  "build-mockfs-fixture.py",
+  "build-libpthread-kernel.py",
+]
+
+[device_tree]
+source = "device:dts/cpday11.dts"
+include_dirs = ["soc:dts"]
+
+[payload]
+volume = "CPDAY11"
+size_mib = 192
+# Loaded directly from DURANIUMESP FAT32 (/EFI/UniXNU/Payloads/DarwinBoot.efi)
+# via systemd-boot / UEFI Shell without modifying boot_a.
+loader = "files"
+title = "Coolpad CPDAY11 UniXNU (iPadOS 17.7.11)"
+panic_screen = true
+timeout = 3
+# Stage 5 initial bring-up: single-core (smp=0); toggle 8-core SMP via
+# `--kernel-arg smp=1` (supported by 01-el2-secondary-cpu-drop.patch +
+# native-smp-secondary.patch + ArmCpu).
+kernel_args = [
+  "-v",
+  "serial=0",
+  "smp=0",
+  "armcpu-self-ipi=1",
+  "sheng-data-persist=0",
+]
+
+[payload.adt]
+# Matches profiles/os/ipados-17.7.11-21H461 (iPad7,1 / J120AP, chip_id 32785).
+chip_id = "0x8011"
+# 2.5 GiB contiguous window: fits inside CPDAY11's 6 GiB (0x1C0000000..0x33E000000)
+# and 3 GiB (0x100000000..0x1BE000000) EfiConventionalMemory runs with zero
+# overlap against any of the 28 LK reserved mblocks and well within the 4 KiB
+# bootstrap table pool (16 pages).
+owned_memory_size = "0xa0000000"
+unique_chip_id = "required"
+# Stage 6 (APFS root via NativeMtkUfs / verified container): uncomment once
+# storage media is staged on a non-Android volume.
+# root_match_volume_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2"
+
+[adt.chosen.u32]
+# Allow DarwinBoot to select the largest contiguous EfiConventionalMemory run
+# without bridging any EfiReservedMemoryType mblock.
+"darwinboot-largest-window" = 1
+# 512 KiB panic log inside CPDAY11's 896 KiB AP-writable pstore/ramoops window
+# (0x48090000..0x48170000), consumed by CONFIG_XNU_DT_PANIC_REGION=y.
+"embedded-panic-log-size" = 0x80000
+
+[adt.pram.bytes]
+# Little-endian <u64 base, u64 size> = <0x0000000048090000, 0x00000000000E0000>
+# Verified against live_lk_fdt.dts (mblock-2-pstore) and cpday11Pkg MemoryMapLib.c;
+# does not overlap any EMI-MPU protected no-map carveout (BL31/TEE/SCP/SSPM/MD1).
+reg = "000009480000000000000e0000000000"
+
+[adt.defaults.u32]
+"kern.maxvnodes" = 32768
+"sleep-disabled" = 1
+# Declare virtual-platform PMGR bypass until a board PMGR stub is integrated.
+"vmm-present" = 1
+
+[adt.options]
+
+[package]
+unixnu = "../UniXNU"
+
+[package.defconfig]
+"ipados-17.7.11-21H461" = "cpday11_defconfig"
+
+[bootimg.image]
+header_version = 4
+pagesize = 4096
+
+# Verified Coolpad CPDAY11 LUN2 (/dev/sdc58, userdata) GPT geometry (4 KiB LBAs,
+# 59,158,520 blocks = 225.67 GiB); merges with os_profile's [userdata].windows.
+[userdata]
+first_lba = 3317760
+last_lba = 62476279
+lba_bytes = 4096

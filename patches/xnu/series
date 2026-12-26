@@ -1,0 +1,5 @@
+# Coolpad CPDAY11 (MT6789) device-specific XNU patch series.
+# Applied after arch:patches/xnu/series, soc:patches/xnu/series, and os:patches/xnu/series.
+01-el2-secondary-cpu-drop.patch
+02-mtk-ovl0-alpha-console.patch
+03-offline-ignition-blob.patch

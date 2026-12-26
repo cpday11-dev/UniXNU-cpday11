@@ -1,0 +1,9 @@
+# Coolpad CPDAY11 UniXNU feeds.
+# Uses the local Format-2 MT6789 common SoC repo and inherits upstream UniXNU's
+# clean apple-oss-distributions/xnu (xnu-10063.141.1, commit d8b80295118e...)
+# plus the ordered patch series — NOT the monolithic woaphone/xnu-mtk fork.
+
+[[source]]
+name = "mt6789"
+kind = "soc"
+local = "../UniXNU-mt6789-common"

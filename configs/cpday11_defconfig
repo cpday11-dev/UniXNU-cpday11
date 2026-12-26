@@ -1,0 +1,22 @@
+# Coolpad CPDAY11 (MT6789) Stage 5 defconfig: 4 KiB native pages + mockfs bring-up.
+# Inherits arch:configs/common.config, soc:configs/mt6789.config, os:configs/ipados.config.
+CONFIG_XNU_ARM64_16K_PAGES=n
+CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_SOURCE_CORECRYPTO14=y
+CONFIG_XNU_SOURCE_PTHREAD=y
+CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
+CONFIG_XNU_TRUST_CACHE_RUNTIME=y
+CONFIG_XNU_SOURCE_MOCKFS=y
+CONFIG_XNU_ARMVIRT_PLATFORM=n
+CONFIG_XNU_ARM_DT_PLATFORM=y
+CONFIG_XNU_ARMCPU=y
+CONFIG_XNU_NATIVE_AES=y
+CONFIG_XNU_NATIVE_ARCH_TIMER=y
+CONFIG_XNU_NATIVE_PAN=y
+CONFIG_XNU_DT_PANIC_REGION=y
+# Stage 6 UFS storage driver is disabled by default during Stage 5 mockfs bring-up.
+# Merge configs/cpday11_ufs.config when moving to Stage 6 APFS root testing.
+# CONFIG_XNU_NATIVE_MTKUFS is not set
+# CONFIG_XNU_NATIVE_RAM_BLOCK is not set
+# CONFIG_XNU_NATIVE_LEGACY_DISPLAY is not set

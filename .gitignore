@@ -1,0 +1,8 @@
+local.toml
+.cache/
+out/
+build/
+*.dtb
+*.adt
+*.o
+*.a

@@ -1,0 +1,139 @@
+From: Coolpad CPDAY11 UniXNU Port
+Subject: [PATCH 2/3] console: force opaque Alpha=0xFF for MTK DISP_OVL0 and enable kPETextMode on -v/vc-text
+
+1. MediaTek MT6789 DISP_OVL0 / DISP_OVL0_2L blends the bootloader ARGB8888 /
+   BGRA8888 framebuffer layer using per-pixel alpha in bits [31:24]. XNU's
+   32-bit video_console.c paints RGB pixels with Alpha=0x00, which renders
+   invisible (transparent) on MTK OVL hardware. Force Alpha=0xFF (0xFF000000U)
+   on all 32-bit video_console pixel stores (vc_paint_char_32,
+   vc_clear_screen, vc_reverse_cursor) without touching DISP_OVL0 MMIO.
+
+2. DarwinBoot sets PE_state.video.v_display=1 so Stage 6/7 display drivers
+   (e.g. GopFramebuffer) can later claim the framebuffer. Without an active
+   boot-progress renderer, PE_create_console() selects kPEGraphicsMode and
+   leaves video_console disabled (gc_enabled=0, disableConsoleOutput=1),
+   hiding all -v boot logs on serial=0 boards like CPDAY11. Switch
+   PE_create_console() to kPETextMode when -v or vc-text=1 is active
+   (explicit vc-text=0 restores kPEGraphicsMode) while preserving v_display=1.
+
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index e62ece1..4f411f4 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -438,6 +438,10 @@ gc_enable( boolean_t enable )
+ 
+ 		VCPUTC_LOCK_UNLOCK();
+ 
++		/* MTK DISP_OVL0 blends on alpha: ensure opaque white on opaque black. */
++		gc_update_color(7, TRUE);
++		gc_update_color(0, FALSE);
++
+ 		gc_ops.clear_screen(gc_x, gc_y, 0, vinfo.v_rows, 2);
+ 		gc_ops.show_cursor(gc_x, gc_y);
+ 
+@@ -1265,15 +1269,15 @@ static unsigned char vc_color_index_table[33] =
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 2 };
+ 
+ static uint32_t vc_colors[8][4] = {
+-	{ 0xFFFFFFFF, 0x00000000, 0x00000000, 0x00000000 },     /* black */
+-	{ 0x23232323, 0x7C007C00, 0x00FF0000, 0x3FF00000 },     /* red	*/
+-	{ 0xb9b9b9b9, 0x03e003e0, 0x0000FF00, 0x000FFC00 },     /* green */
+-	{ 0x05050505, 0x7FE07FE0, 0x00FFFF00, 0x3FFFFC00 },     /* yellow */
+-	{ 0xd2d2d2d2, 0x001f001f, 0x000000FF, 0x000003FF },     /* blue	 */
++	{ 0xFFFFFFFF, 0x00000000, 0xFF000000, 0x00000000 },     /* black */
++	{ 0x23232323, 0x7C007C00, 0xFFFF0000, 0x3FF00000 },     /* red	*/
++	{ 0xb9b9b9b9, 0x03e003e0, 0xFF00FF00, 0x000FFC00 },     /* green */
++	{ 0x05050505, 0x7FE07FE0, 0xFFFFFF00, 0x3FFFFC00 },     /* yellow */
++	{ 0xd2d2d2d2, 0x001f001f, 0xFF0000FF, 0x000003FF },     /* blue	 */
+ //	{ 0x80808080, 0x31933193, 0x00666699, 0x00000000 },	/* blue	 */
+-	{ 0x18181818, 0x7C1F7C1F, 0x00FF00FF, 0x3FF003FF },     /* magenta */
+-	{ 0xb4b4b4b4, 0x03FF03FF, 0x0000FFFF, 0x000FFFFF },     /* cyan	*/
+-	{ 0x00000000, 0x7FFF7FFF, 0x00FFFFFF, 0x3FFFFFFF }      /* white */
++	{ 0x18181818, 0x7C1F7C1F, 0xFFFF00FF, 0x3FF003FF },     /* magenta */
++	{ 0xb4b4b4b4, 0x03FF03FF, 0xFF00FFFF, 0x000FFFFF },     /* cyan	*/
++	{ 0x00000000, 0x7FFF7FFF, 0xFFFFFFFF, 0x3FFFFFFF }      /* white */
+ };
+ 
+ static uint32_t vc_color_fore = 0;
+@@ -1370,9 +1374,10 @@ vc_clear_screen(unsigned int xx, unsigned int yy, unsigned int scrreg_top,
+ 		break;
+ 	}
+ 
++	const uint32_t fill = (vinfo.v_depth == 32) ? (vc_color_back | 0xFF000000U) : vc_color_back;
+ 	for (row = p; row < endp; row += rowlongs) {
+ 		for (col = 0; col < rowline; col++) {
+-			*(row + col) = vc_color_back;
++			*(row + col) = fill;
+ 		}
+ 	}
+ }
+@@ -1577,7 +1582,7 @@ vc_paint_char_32(unsigned int xx, unsigned int yy, unsigned char ch, int attrs,
+ 				uint32_t val = *theChar++;
+ 				if (theCharPrevious == NULL || val != *theCharPrevious++) {
+ 					val = (vc_color_back & ~val) | (vc_color_fore & val);
+-					*store++ = val;
++					*store++ = val | 0xFF000000U;
+ 				} else {
+ 					store++;
+ 				}
+@@ -1604,7 +1609,7 @@ vc_paint_char_32(unsigned int xx, unsigned int yy, unsigned char ch, int attrs,
+ 				}
+ 
+ 				val = (vc_color_back & ~val) | (vc_color_fore & val);
+-				*store++ = val;
++				*store++ = val | 0xFF000000U;
+ 				lastpixel = save;
+ 			}
+ 
+@@ -1725,7 +1730,7 @@ vc_reverse_cursor(unsigned int xx, unsigned int yy)
+ 			break;
+ 		case 32:
+ 			for (col = 0; col < 8; col++) {
+-				where[col] = ~where[col];
++				where[col] = (~where[col]) | 0xFF000000U;
+ 			}
+ 			break;
+ 		}
+@@ -2145,7 +2150,7 @@ vc_blit_rect_32(int x, int y, int bx,
+ 			} else {
+ 				out = data;
+ 			}
+-			*(dst + col) = out;
++			*(dst + col) = out | 0xFF000000U;
+ 		}
+ 		dst = (volatile unsigned int *) (((volatile char*)dst) + vinfo.v_rowbytes);
+ 		if (backPtr) {
+@@ -2271,7 +2276,7 @@ vc_decompress_lzss_next_pixel(int next_data, lzss_image_state* state)
+ 	    | ((uint32_t) state->clut[palette_index + 1] << 8)
+ 	    | ((uint32_t) state->clut[palette_index + 2]);
+ 
+-	*(state->row_start + state->col) = pixel_value;
++	*(state->row_start + state->col) = pixel_value | 0xFF000000U;
+ 
+ 	if (++state->col >= state->width) {
+ 		state->col = 0;
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index f3532cc..904b517 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -534,7 +534,19 @@ PE_create_console(void)
+ 	 */
+ 	check_for_panic_log();
+ 
+-	if (PE_state.video.v_display) {
++	/*
++	 * DarwinBoot sets v_display=1 so Stage 6/7 display drivers (e.g.
++	 * GopFramebuffer) can later claim the framebuffer. Without an active
++	 * boot-progress renderer, kPEGraphicsMode leaves the video console
++	 * disabled; switch to kPETextMode when -v or vc-text=1 is present
++	 * (explicit vc-text=0 restores kPEGraphicsMode) while keeping v_display=1.
++	 */
++	uint32_t vc_text = 0;
++	uint32_t verbose = 0;
++	boolean_t use_text = PE_parse_boot_argn("vc-text", &vc_text, sizeof(vc_text))
++	    ? (vc_text != 0)
++	    : PE_parse_boot_argn("-v", &verbose, sizeof(verbose));
++	if (PE_state.video.v_display && !use_text) {
+ 		PE_initialize_console(&PE_state.video, kPEGraphicsMode);
+ 	} else {
+ 		PE_initialize_console(&PE_state.video, kPETextMode);

@@ -1,0 +1,9 @@
+NativeMtkUfs for Coolpad CPDAY11 / MediaTek MT6789
+
+Ported from woaphone/UniXNU-yunluo (drivers/NativeMtkUfs) with hardcoded
+yunluo partition offsets and xnu-mtk kernel trace externs removed in favor of
+explicitly configured, read-only-by-default LBA windows (LbaWindow.h).
+
+Bounded READ recovery (ReadRecovery.h): informed by HelioDarwin patch 0186
+(https://github.com/squeeeezy/HelioDarwin); MIT license retained in
+LICENSE.HelioDarwin.

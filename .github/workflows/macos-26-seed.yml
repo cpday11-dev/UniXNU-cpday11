@@ -1,0 +1,323 @@
+name: macOS 26 Data Seed & Fixture Builder (CPDAY11)
+
+on:
+  workflow_dispatch:
+    inputs:
+      unixnu_ref:
+        description: UniXNU/UniXNU commit SHA or branch to check out
+        required: true
+        default: "ccd2dc1b4e25d518e007812f39ce375164c8cebe"
+      data_gib:
+        description: APFS Data container logical size in GiB (3..1024; DBRDISK1 sparse pack is only a few MiB)
+        required: true
+        default: "4"
+      skip_setup:
+        description: Pre-populate purplebuddy/springboard/migration plists to skip Setup Assistant
+        type: boolean
+        default: true
+      no_auto_dim:
+        description: Disable SpringBoard auto-dim / idle sleep via seed-data-skip-setup.py (requires skip_setup=true; recommended before touch works)
+        type: boolean
+        default: true
+      build_mockfs_fixture:
+        description: Also build signed Stage 5 mockfs /sbin/launchd fixture (launchd.macho + trustcache.bundle)
+        type: boolean
+        default: false
+      os_build:
+        description: Target iPadOS build version matching profiles/os/ipados-17.7.11-21H461/profile.toml
+        required: true
+        default: "21H461"
+      ipsw_url:
+        description: Optional custom IPSW URL (empty uses UniXNU profiles/os/ipados-17.7.11-21H461/profile.toml)
+        required: false
+        default: ""
+      xcode:
+        description: Preferred Xcode version on macos-26 (/Applications/Xcode_<version>.app; falls back to installed Xcode)
+        required: false
+        default: "26.6"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpday11-macos26-seed-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-seed:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Check out UniXNU-cpday11
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: device
+          persist-credentials: false
+
+      - name: Check out UniXNU (with DarwinBoot packed_ramdisk helper)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref }}
+          path: unixnu
+          persist-credentials: false
+
+      - name: Init DarwinBoot submodule (for packed_ramdisk.py)
+        working-directory: unixnu
+        run: git submodule update --init --depth 1 drivers/DarwinBoot
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        if: runner.environment != 'self-hosted'
+        with:
+          python-version: "3.13"
+
+      - name: Validate inputs & select Xcode
+        id: check
+        env:
+          DATA_GIB: ${{ inputs.data_gib }}
+          OS_BUILD: ${{ inputs.os_build }}
+          SKIP_SETUP: ${{ inputs.skip_setup }}
+          NO_AUTO_DIM: ${{ inputs.no_auto_dim }}
+          XCODE_PREF: ${{ inputs.xcode }}
+          BUILD_MOCKFS: ${{ inputs.build_mockfs_fixture }}
+        run: |
+          set -euo pipefail
+          ipsw_url=$(jq -r '.inputs.ipsw_url // ""' "$GITHUB_EVENT_PATH")
+          if [ -n "$ipsw_url" ]; then echo "::add-mask::$ipsw_url"; fi
+          if ! [[ "$DATA_GIB" =~ ^[0-9]+$ ]] || [ "$DATA_GIB" -lt 3 ] || [ "$DATA_GIB" -gt 1024 ]; then
+            echo "::error::data_gib must be an integer in 3..1024 (got '$DATA_GIB')"
+            exit 1
+          fi
+          if ! [[ "$OS_BUILD" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::invalid os_build '$OS_BUILD'"
+            exit 1
+          fi
+          if [ "$NO_AUTO_DIM" = "true" ] && [ "$SKIP_SETUP" != "true" ]; then
+            echo "::error::no_auto_dim=true requires skip_setup=true (seed-data-skip-setup.py always writes SetupDone=True)"
+            exit 1
+          fi
+          # Verify required UniXNU scripts exist and os_build matches profile.toml.
+          for f in scripts/make-data-seed.py scripts/seed-data-grow.py scripts/seed-data-skip-setup.py \
+                   scripts/build-native-user-fixture.py drivers/DarwinBoot/Test/packed_ramdisk.py \
+                   profiles/os/ipados-17.7.11-21H461/profile.toml; do
+            [ -f "unixnu/$f" ] || { echo "::error::missing unixnu/$f"; exit 1; }
+          done
+          python3 - "$OS_BUILD" <<'PY'
+          import sys, tomllib
+          from pathlib import Path
+          profile = tomllib.loads(Path('unixnu/profiles/os/ipados-17.7.11-21H461/profile.toml').read_text())
+          expected = profile['ipsw']['build']
+          if sys.argv[1] != expected:
+              raise SystemExit(f"::error::os_build '{sys.argv[1]}' does not match profile.toml build '{expected}'")
+          PY
+          dev_dir=""
+          if [ -n "$XCODE_PREF" ] && [ -d "/Applications/Xcode_${XCODE_PREF}.app/Contents/Developer" ]; then
+            dev_dir="/Applications/Xcode_${XCODE_PREF}.app/Contents/Developer"
+          else
+            latest=$(ls -d /Applications/Xcode_*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$latest" ] && [ -d "$latest/Contents/Developer" ]; then
+              dev_dir="$latest/Contents/Developer"
+            fi
+          fi
+          if [ "$BUILD_MOCKFS" = "true" ] && [ -z "$dev_dir" ]; then
+            echo "::error::Xcode is required for build_mockfs_fixture but none was found under /Applications"
+            exit 1
+          fi
+          echo "developer_dir=$dev_dir" >> "$GITHUB_OUTPUT"
+          sw_vers
+          uname -m
+          python3 --version
+          if [ -n "$dev_dir" ]; then
+            DEVELOPER_DIR="$dev_dir" xcodebuild -version
+          fi
+          df -h "$RUNNER_TEMP"
+
+      - name: Stream OS DMG and build APFS Data seed (.dbr)
+        id: seed
+        working-directory: unixnu
+        env:
+          DATA_GIB: ${{ inputs.data_gib }}
+          OS_BUILD: ${{ inputs.os_build }}
+          SKIP_SETUP: ${{ inputs.skip_setup }}
+          NO_AUTO_DIM: ${{ inputs.no_auto_dim }}
+        run: |
+          set -euo pipefail
+          ART_DIR="$RUNNER_TEMP/cpday11-artifacts"
+          WORK_DIR="$RUNNER_TEMP/cpday11-work"
+          OS_MOUNT="$WORK_DIR/os-mount"
+          OS_DMG_FILE="$WORK_DIR/os-dmg.path"
+          rm -rf "$ART_DIR" "$WORK_DIR"
+          mkdir -p "$ART_DIR" "$WORK_DIR" "$OS_MOUNT"
+
+          ipsw_url=$(jq -r '.inputs.ipsw_url // ""' "$GITHUB_EVENT_PATH")
+
+          # 1. Stream ONLY the verified OS DMG from the IPSW using UniXNU's range-request Ipsw helper.
+          #    Write the resulting path to $OS_DMG_FILE so ipsw.py progress logs stream live to stdout.
+          python3 - "$WORK_DIR" "$ipsw_url" "$OS_DMG_FILE" "$OS_BUILD" <<'PY'
+          import os, sys, tomllib
+          from pathlib import Path
+          from types import SimpleNamespace
+
+          sys.path.insert(0, 'scripts')
+          from unixnu.ipsw import Ipsw
+
+          work = Path(sys.argv[1])
+          override_url = sys.argv[2].strip()
+          out_path_file = Path(sys.argv[3])
+          expected_build = sys.argv[4]
+          profile = tomllib.loads(Path('profiles/os/ipados-17.7.11-21H461/profile.toml').read_text())
+          assert profile['ipsw']['build'] == expected_build, f"build mismatch: {profile['ipsw']['build']} != {expected_build}"
+          if override_url:
+              profile['ipsw']['url'] = override_url
+
+          class MiniCtx:
+              def __init__(self, board, out_root):
+                  self.board = board
+                  self.out_root = out_root
+                  self.args = SimpleNamespace(ipsw=None)
+              def option_text(self, attr, env_name):
+                  return getattr(self.args, attr, None) or os.environ.get(env_name)
+
+          ctx = MiniCtx(profile, work)
+          os_dmg = Ipsw(ctx).disk_image('OS')
+          out_path_file.write_text(str(os_dmg))
+          PY
+          OS_DMG=$(cat "$OS_DMG_FILE")
+          [ -f "$OS_DMG" ] || { echo "::error::OS DMG not found at '$OS_DMG'"; exit 1; }
+          echo "Extracted OS DMG: $OS_DMG"
+
+          # 2. Attach the OS DMG read-only at a dedicated private mountpoint, create the Data seed
+          #    via make-data-seed.py (sets CAEnableFramebufferCompression=False,
+          #    CAEnableDeepFramebuffer=False, CAEnableIOSurfaceCompression=False).
+          #    When no_auto_dim=true, apply seed-data-skip-setup.py on a 3 GiB base first (avoiding
+          #    full-container RAM buffering in seed-data-skip-setup.py), then grow to data_gib via
+          #    seed-data-grow.py.
+          OS_DEV=""
+          trap 'if [ -n "${OS_DEV:-}" ]; then hdiutil detach "$OS_DEV" -force >/dev/null 2>&1 || true; fi' EXIT
+          ATTACH_PLIST="$WORK_DIR/attach.plist"
+          hdiutil attach -readonly -nobrowse -noverify -mountpoint "$OS_MOUNT" -plist "$OS_DMG" > "$ATTACH_PLIST"
+          OS_DEV=$(python3 - "$ATTACH_PLIST" <<'PY'
+          import plistlib, sys
+          from pathlib import Path
+          info = plistlib.loads(Path(sys.argv[1]).read_bytes())
+          entities = info.get('system-entities', [])
+          if not entities or not entities[0].get('dev-entry'):
+              raise SystemExit(f'Unexpected hdiutil attach plist: {info}')
+          print(entities[0]['dev-entry'])
+          PY
+          )
+          if [ ! -f "$OS_MOUNT/sbin/launchd" ] || [ ! -d "$OS_MOUNT/private/var" ]; then
+            echo "::error::Mounted OS DMG at $OS_MOUNT is missing sbin/launchd or private/var"
+            exit 1
+          fi
+          echo "Mounted IPSW OS volume at: $OS_MOUNT (device $OS_DEV)"
+
+          FINAL_DBR="$ART_DIR/cpday11-data-${OS_BUILD}-${DATA_GIB}g.dbr"
+          if [ "$NO_AUTO_DIM" = "true" ]; then
+            BASE_3G="$WORK_DIR/cpday11-data-base-3g.dbr"
+            NODIM_3G="$WORK_DIR/cpday11-data-nodim-3g.dbr"
+            python3 scripts/make-data-seed.py "$OS_MOUNT" "$BASE_3G" --gib 3 --build "$OS_BUILD" --skip-setup
+            hdiutil detach "$OS_DEV" -force
+            OS_DEV=""
+            python3 scripts/seed-data-skip-setup.py "$BASE_3G" "$NODIM_3G" --no-auto-dim "--build=${OS_BUILD}"
+            cp "${NODIM_3G%.dbr}.json" "$ART_DIR/seed-skip-setup.json"
+            if [ "$DATA_GIB" -gt 3 ]; then
+              python3 scripts/seed-data-grow.py --gib "$DATA_GIB" "$NODIM_3G" "$FINAL_DBR"
+            else
+              mv "$NODIM_3G" "$FINAL_DBR"
+            fi
+          else
+            seed_args=(scripts/make-data-seed.py "$OS_MOUNT" "$FINAL_DBR" --gib "$DATA_GIB" --build "$OS_BUILD")
+            if [ "$SKIP_SETUP" = "true" ]; then
+              seed_args+=(--skip-setup)
+            fi
+            python3 "${seed_args[@]}"
+            hdiutil detach "$OS_DEV" -force
+            OS_DEV=""
+          fi
+
+          # 3. Verify packed DBRDISK1 integrity & record metadata (inspect() returns (meta, header_bytes)).
+          python3 - "$FINAL_DBR" "$ART_DIR/seed-inspect.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, 'drivers/DarwinBoot/Test')
+          import packed_ramdisk
+
+          info, header = packed_ramdisk.inspect(Path(sys.argv[1]))
+          assert header[32:36] == b'NXSB', f'expected APFS NXSB header, got {header[32:36]!r}'
+          Path(sys.argv[2]).write_text(json.dumps(info, indent=2) + '\n')
+          print(json.dumps(info, indent=2))
+          PY
+
+      - name: Build signed Stage 5 mockfs /sbin/launchd fixture (optional)
+        if: inputs.build_mockfs_fixture == true
+        working-directory: unixnu
+        env:
+          DEVELOPER_DIR: ${{ steps.check.outputs.developer_dir }}
+        run: |
+          set -euo pipefail
+          FIX_DIR="$RUNNER_TEMP/cpday11-artifacts/mockfs-fixture"
+          mkdir -p "$FIX_DIR"
+          python3 scripts/build-native-user-fixture.py --output "$FIX_DIR" --signing-page-size 4096
+          ls -la "$FIX_DIR"
+
+      - name: Generate SHA-256 manifest
+        run: |
+          set -euo pipefail
+          ART_DIR="$RUNNER_TEMP/cpday11-artifacts"
+          (
+            cd "$ART_DIR"
+            find . -type f ! -name 'SHA256SUMS.txt' | sort | sed 's|^\./||' | xargs shasum -a 256 > SHA256SUMS.txt
+          )
+          cat "$ART_DIR/SHA256SUMS.txt"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cpday11-seed-${{ inputs.os_build }}-${{ inputs.data_gib }}g-${{ github.run_id }}
+          path: ${{ runner.temp }}/cpday11-artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Job summary
+        if: always()
+        env:
+          OS_BUILD: ${{ inputs.os_build }}
+          DATA_GIB: ${{ inputs.data_gib }}
+          SKIP_SETUP: ${{ inputs.skip_setup }}
+          NO_AUTO_DIM: ${{ inputs.no_auto_dim }}
+          BUILD_MOCKFS: ${{ inputs.build_mockfs_fixture }}
+          UNIXNU_REF: ${{ inputs.unixnu_ref }}
+        run: |
+          ART_DIR="$RUNNER_TEMP/cpday11-artifacts"
+          {
+            echo "## Coolpad CPDAY11 macOS 26 Data Seed Build"
+            echo
+            printf -- '- **OS build**: `%s`\n' "$OS_BUILD"
+            printf -- '- **Data container size**: `%s GiB` (DBRDISK1 packed)\n' "$DATA_GIB"
+            printf -- '- **Skip Setup**: `%s` | **No Auto-Dim**: `%s`\n' "$SKIP_SETUP" "$NO_AUTO_DIM"
+            echo '- **CAEnableFramebufferCompression**: `False` (CPU GOP safe)'
+            printf -- '- **Stage 5 mockfs fixture**: `%s`\n' "$BUILD_MOCKFS"
+            printf -- '- **UniXNU ref**: `%s`\n' "$UNIXNU_REF"
+            if [ -f "$ART_DIR/SHA256SUMS.txt" ]; then
+              echo
+              echo "### SHA-256 Checksums"
+              echo '```'
+              cat "$ART_DIR/SHA256SUMS.txt"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up temporary IPSW / DMG files
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/cpday11-work"

@@ -1,0 +1,32 @@
+From: Coolpad CPDAY11 UniXNU Port
+Subject: [PATCH 3/3] bsd/sysctl: return ENOENT for security.mac.img4.ignition_blob on offline boot
+
+During Stage 6 userspace startup, launchd queries the sysctl
+security.mac.img4.ignition_blob. On an offline UniXNU boot without iBoot,
+AppleImage4's sysctl handler blocks indefinitely waiting for an ignition blob
+that will never be supplied.
+
+Intercept userspace queries for security.mac.img4.ignition_blob in sysctl_root()
+and return ENOENT cleanly (releasing sysctl_geometry_lock via goto err).
+
+diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
+index e4b17c6..3a4e5c5 100644
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -1706,6 +1706,16 @@ found:
+ 		}
+ 	}
+ 
++	/*
++	 * Offline UniXNU boot has no iBoot-supplied Image4 ignition blob;
++	 * AppleImage4's handler otherwise blocks launchd indefinitely.
++	 */
++	if (!from_kernel && namestring &&
++	    strcmp(namestring, "security.mac.img4.ignition_blob") == 0) {
++		error = ENOENT;
++		goto err;
++	}
++
+ 	/* If writing isn't allowed */
+ 	if (req->newptr && (!(oid->oid_kind & CTLFLAG_WR) ||
+ 	    ((oid->oid_kind & CTLFLAG_SECURE) && securelevel > 0))) {
