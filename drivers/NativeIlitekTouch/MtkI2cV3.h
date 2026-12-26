@@ -27,10 +27,22 @@ static constexpr uint64_t kApdmaPagePhysSize  = 0x1000ULL;
 static constexpr uint32_t kApdmaI2c0Offset    = 0x0080u;       // 0x10217080
 static constexpr uint64_t kImpIicWrapWPhys    = 0x11E02000ULL;
 static constexpr uint64_t kImpIicWrapWSize    = 0x1000ULL;
+static constexpr uint64_t kTopckgenPhys       = 0x10000000ULL;
+static constexpr uint64_t kTopckgenSize       = 0x1000ULL;
 static constexpr uint64_t kInfraAoPhys        = 0x10001000ULL;
 static constexpr uint64_t kInfraAoSize        = 0x1000ULL;
 static constexpr uint64_t kPioPhysBase        = 0x10005000ULL;
 static constexpr uint64_t kPioPhysSize        = 0x1000ULL;
+
+// topckgen@10000000 CLK_TOP_I2C_SEL (CLK_CFG_10 @ 0xB0, CLR @ 0xB8 b15, UPDATE1 @ 0x08 b10).
+// Parents (clk-mt6789-topckgen.c): 0=26.0 MHz, 1=68.25 MHz, 2=124.8 MHz.
+static constexpr uint32_t kTopClkCfgUpdate1   = 0x0008u;
+static constexpr uint32_t kTopClkCfg10        = 0x00B0u;
+static constexpr uint32_t kTopClkCfg10Clr     = 0x00B8u;
+static constexpr uint32_t kTopClkCfg10I2cPd   = 1u << 15;
+static constexpr uint32_t kTopClkCfg10SelShft = 8u;
+static constexpr uint32_t kTopClkCfg10SelMask = 0x3u;
+static constexpr uint32_t kTopClkUpd1I2cBit   = 1u << 10;
 
 // imp_iic_wrap_w@11e02000 active-low clock gates (write 1 to CLR ungates clock).
 static constexpr uint32_t kImpIicCgSta        = 0x0E00u;
@@ -38,9 +50,10 @@ static constexpr uint32_t kImpIicCgClr        = 0x0E04u;
 static constexpr uint32_t kImpIicCgSet        = 0x0E08u;
 static constexpr uint32_t kImpIicWBitI2c0     = 1u << 0;
 
-// infracfg_ao@10001000 active-low clock gates for I2C pseudo & APDMA.
+// infracfg_ao@10001000 active-low clock gates for I2C pseudo & APDMA (incl. parent pseudo clock).
 static constexpr uint32_t kInfra0CgClr        = 0x0084u;
 static constexpr uint32_t kInfra0BitI2cPseudo = 1u << 11;
+static constexpr uint32_t kInfra0BitApDmaPsdo = 1u << 12;
 static constexpr uint32_t kInfra5CgClr        = 0x00D4u;
 static constexpr uint32_t kInfra5BitApDma     = 1u << 31;
 
@@ -99,13 +112,36 @@ static constexpr uint16_t kFifoAddrClr        = 0x0001u;
 static constexpr uint16_t kDelayLenDefault    = 0x0002u;
 static constexpr uint16_t kFsStartCon         = 0x1800u;
 static constexpr uint16_t kStartTransac       = 0x0001u;
+static constexpr uint16_t kRsMulTrig          = 1u << 14;  // mt6789_compat.auto_restart = 1
 static constexpr uint16_t kDebugReliability   = 0x0010u;
 static constexpr uint16_t kDebugDmaAckEn      = 0x0008u;
 
-// Conservative 400 kHz Fast-Mode fallback timing if bootloader left TIMING==0
-// (i2c_ck ~ 124.8 MHz / clock_div=1 -> sample_cnt=2, step_cnt=10..12).
-static constexpr uint16_t kFallbackTiming400k  = 0x020Au;
-static constexpr uint16_t kFallbackLtiming400k = 0x008Cu;
+// Exact Linux mtk_i2c_set_speed() 400 kHz Fast-Mode timing tuples for MT6789
+// (clock_div=0, timing_adjust=1, ltiming_adjust=1) indexed by CLK_CFG_10[9:8]:
+//   sel=0 (26.0 MHz):  htiming=0x001B, ltiming=0x0025, ext=0x1301, sda=0x100A (393.9 kHz)
+//   sel=1 (68.25 MHz): htiming=0x040C, ltiming=0x0114, ext=0x3201, sda=0x1005 (396.8 kHz)
+//   sel=2 (124.8 MHz): htiming=0x0419, ltiming=0x0123, ext=0x5801, sda=0x100A (400.0 kHz)
+// Defaults to the 124.8 MHz (largest divisor, safest) tuple if sel is reserved/unmapped.
+struct TimingTuple {
+    uint16_t timing;
+    uint16_t ltiming;
+    uint16_t extConf;
+    uint16_t sdaTiming;
+    uint16_t clockDiv;
+    uint16_t hs;
+};
+
+static inline TimingTuple fallbackTimingForI2cSel(uint32_t sel) {
+    switch (sel & kTopClkCfg10SelMask) {
+        case 0u:
+            return {0x001Bu, 0x0025u, 0x1301u, 0x100Au, 0u, 0u};
+        case 1u:
+            return {0x040Cu, 0x0114u, 0x3201u, 0x1005u, 0u, 0u};
+        case 2u:
+        default:
+            return {0x0419u, 0x0123u, 0x5801u, 0x100Au, 0u, 0u};
+    }
+}
 
 // APDMA channel offsets (relative to 0x10217080, 32-bit registers).
 static constexpr uint32_t kDmaIntFlag         = 0x0000u;
@@ -135,23 +171,39 @@ static constexpr uint32_t kMaxTransferBytes   = 256u;
 
 static inline uint16_t read16(volatile uint8_t *base, uint32_t off) {
     uint16_t v = *reinterpret_cast<volatile uint16_t *>(base + off);
+#if defined(__aarch64__)
     __asm__ volatile("dsb ld" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
     return v;
 }
 
 static inline void write16(volatile uint8_t *base, uint32_t off, uint16_t v) {
+#if defined(__aarch64__)
     __asm__ volatile("dsb st" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
     *reinterpret_cast<volatile uint16_t *>(base + off) = v;
 }
 
 static inline uint32_t read32(volatile uint8_t *base, uint32_t off) {
     uint32_t v = *reinterpret_cast<volatile uint32_t *>(base + off);
+#if defined(__aarch64__)
     __asm__ volatile("dsb ld" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
     return v;
 }
 
 static inline void write32(volatile uint8_t *base, uint32_t off, uint32_t v) {
+#if defined(__aarch64__)
     __asm__ volatile("dsb st" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
     *reinterpret_cast<volatile uint32_t *>(base + off) = v;
 }
 
@@ -159,6 +211,7 @@ struct Controller {
     volatile uint8_t *i2c = nullptr;
     volatile uint8_t *dma = nullptr;
     volatile uint8_t *impWrap = nullptr;
+    volatile uint8_t *topckgen = nullptr;
     volatile uint8_t *infraAo = nullptr;
     volatile uint8_t *pio = nullptr;
 
@@ -173,8 +226,12 @@ struct Controller {
     uint64_t (*nowUs)() = nullptr;
 
     void ungateClocks() {
+        if (topckgen) {
+            write32(topckgen, kTopClkCfg10Clr, kTopClkCfg10I2cPd);
+            write32(topckgen, kTopClkCfgUpdate1, kTopClkUpd1I2cBit);
+        }
         if (infraAo) {
-            write32(infraAo, kInfra0CgClr, kInfra0BitI2cPseudo);
+            write32(infraAo, kInfra0CgClr, kInfra0BitI2cPseudo | kInfra0BitApDmaPsdo);
             write32(infraAo, kInfra5CgClr, kInfra5BitApDma);
         }
         if (impWrap) {
@@ -192,6 +249,7 @@ struct Controller {
     }
 
     // Snapshot any existing timing set by LK/UEFI before resetting the controller.
+    // When LK left TIMING==0, derive the exact 400 kHz tuple from CLK_CFG_10[9:8].
     void captureTiming() {
         if (!i2c) return;
         savedTiming = read16(i2c, kRegTiming);
@@ -201,12 +259,16 @@ struct Controller {
         savedSdaTiming = read16(i2c, kRegSdaTiming);
         savedHs = read16(i2c, kRegHs);
         if (savedTiming == 0u) {
-            savedTiming = kFallbackTiming400k;
-            savedLtiming = kFallbackLtiming400k;
-            savedExtConf = kFsStartCon;
-            savedClockDiv = 0u;
-            savedSdaTiming = 0u;
-            savedHs = 0u;
+            const uint32_t sel = topckgen
+                ? ((read32(topckgen, kTopClkCfg10) >> kTopClkCfg10SelShft) & kTopClkCfg10SelMask)
+                : 2u;
+            const TimingTuple fb = fallbackTimingForI2cSel(sel);
+            savedTiming = fb.timing;
+            savedLtiming = fb.ltiming;
+            savedExtConf = fb.extConf;
+            savedClockDiv = fb.clockDiv;
+            savedSdaTiming = fb.sdaTiming;
+            savedHs = fb.hs;
         }
     }
 
@@ -281,7 +343,7 @@ struct Controller {
         }
 
         write32(dma, kDmaEn, kDmaStartEn);
-        write16(i2c, kRegStart, kStartTransac);
+        write16(i2c, kRegStart, static_cast<uint16_t>(kStartTransac | kRsMulTrig));
 
         const uint64_t deadline = nowUs() + timeoutUs;
         uint16_t stat = 0u;

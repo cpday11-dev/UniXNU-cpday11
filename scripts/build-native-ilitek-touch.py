@@ -10,11 +10,47 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 
 COMPONENT = 'NativeIlitekTouch'
 REPO = Path(__file__).resolve().parents[1]
+
+
+def macho_sections(data):
+    """Return {(segname, sectname): (fileoff, size)} from a 64-bit Mach-O object."""
+    magic, cpu, subtype, kind, count, commands_size = struct.unpack_from('<6I', data)
+    if (magic, cpu, subtype, kind) != (0xfeedfacf, 0x100000c, 0, 1):
+        raise ValueError('expected an ARM64 Mach-O object')
+    sections = {}
+    at = 32
+    end = at + commands_size
+    for _ in range(count):
+        command, length = struct.unpack_from('<II', data, at)
+        if command == 0x19:  # LC_SEGMENT_64
+            nsects = struct.unpack_from('<I', data, at + 64)[0]
+            sec_at = at + 72
+            for _ in range(nsects):
+                sectname = data[sec_at:sec_at + 16].split(b'\0', 1)[0].decode()
+                segname = data[sec_at + 16:sec_at + 32].split(b'\0', 1)[0].decode()
+                size, offset = struct.unpack_from('<QI', data, sec_at + 40)
+                sections[(segname, sectname)] = (offset, size)
+                sec_at += 80
+        at += length
+    return sections
+
+
+def find_objcopy(explicit, clang_path):
+    if explicit:
+        return explicit
+    sibling = Path(clang_path).resolve().with_name('llvm-objcopy')
+    if sibling.is_file():
+        return str(sibling)
+    found = shutil.which('llvm-objcopy')
+    if found:
+        return found
+    raise FileNotFoundError('llvm-objcopy not found; pass --objcopy PATH')
 
 
 def compile_command(record, source, destination, tree):
@@ -82,6 +118,8 @@ def main():
                         help='IOPlatformExpert.cpo.json from the matching XNU build')
     parser.add_argument('--ar', default='ar',
                         help='archiver executable (e.g. xcrun ar or toolchain llvm-ar)')
+    parser.add_argument('--objcopy', default='',
+                        help='llvm-objcopy executable for stripping __DATA,__mod_init_func')
     parser.add_argument('--output-dir', type=Path, required=True,
                         help='new absolute directory; existing outputs are never overwritten')
     args = parser.parse_args()
@@ -92,25 +130,72 @@ def main():
     if not args.output_dir.is_absolute() or args.output_dir.exists():
         parser.error('--output-dir must be a new absolute directory')
     out = args.output_dir.resolve()
+    init_source = REPO / 'drivers' / COMPONENT / (COMPONENT + 'Init.cpp')
     destination = out / (COMPONENT + '.o')
+    late_destination = out / (COMPONENT + '.late.o')
+    init_destination = out / (COMPONENT + 'Init.o')
     command = compile_command(record, source, destination, tree)
+    init_command = compile_command(record, init_source, init_destination, tree)
     out.mkdir(parents=True, exist_ok=False)
     (out / 'compile-command.json').write_text(json.dumps(command, indent=2) + '\n')
+    (out / 'init-compile-command.json').write_text(json.dumps(init_command, indent=2) + '\n')
     result = subprocess.run(command, cwd=record['directory'], text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     (out / 'compile.log').write_text(result.stdout)
     if result.returncode:
         raise SystemExit(result.stdout[-4000:])
-    verify_object(destination.read_bytes())
+    init_result = subprocess.run(init_command, cwd=record['directory'], text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    (out / 'init-compile.log').write_text(init_result.stdout)
+    if init_result.returncode:
+        raise SystemExit(init_result.stdout[-4000:])
+    raw_obj = destination.read_bytes()
+    init_obj = init_destination.read_bytes()
+    verify_object(raw_obj)
+    verify_object(init_obj)
+    if ('__DATA', '__mod_init_func') in macho_sections(init_obj):
+        raise ValueError('NativeIlitekTouchInit.o must not contain __DATA,__mod_init_func')
+    objcopy = find_objcopy(args.objcopy, command[0])
+    # Deferred metaclass registration (matches UniXNU/scripts/build-sheng-hid-input.py):
+    # strip __DATA,__mod_init_func and globalize __GLOBAL__sub_I_NativeIlitekTouch.cpp
+    # so the kernel does not construct NativeIlitekTouch::gMetaClass before prelinked
+    # IOHIDFamily initializes IOHIDDevice::gMetaClass.
+    subprocess.run([
+        objcopy,
+        '--remove-section=__DATA,__mod_init_func',
+        f'--globalize-symbol=__GLOBAL__sub_I_{COMPONENT}.cpp',
+        str(destination),
+        str(late_destination),
+    ], check=True)
+    late_obj = late_destination.read_bytes()
+    verify_object(late_obj)
+    raw_secs = macho_sections(raw_obj)
+    late_secs = macho_sections(late_obj)
+    if ('__DATA', '__mod_init_func') in late_secs:
+        raise ValueError('__DATA,__mod_init_func was not stripped from .late.o')
+    raw_text_off, raw_text_sz = raw_secs[('__TEXT', '__text')]
+    late_text_off, late_text_sz = late_secs[('__TEXT', '__text')]
+    if raw_obj[raw_text_off:raw_text_off + raw_text_sz] != late_obj[late_text_off:late_text_off + late_text_sz]:
+        raise ValueError('__TEXT,__text changed during deferred metaclass objcopy')
     archive = out / ('lib' + COMPONENT + '.a')
-    ar_cmd = args.ar.split() + ['rcs', str(archive), str(destination)]
+    ar_cmd = args.ar.split() + ['rcs', str(archive), str(late_destination), str(init_destination)]
     subprocess.run(ar_cmd, check=True)
     report = {
         'source': str(source),
+        'init_source': str(init_source),
         'recipe': str(recipe),
+        'object': str(destination),
+        'late_object': str(late_destination),
+        'init_object': str(init_destination),
         'archive': str(archive),
         'source_sha256': hashlib.sha256(source.read_bytes()).hexdigest(),
+        'init_source_sha256': hashlib.sha256(init_source.read_bytes()).hexdigest(),
+        'late_object_sha256': hashlib.sha256(late_obj).hexdigest(),
+        'init_object_sha256': hashlib.sha256(init_obj).hexdigest(),
         'archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
+        'mod_init_func_stripped': True,
+        'deferred_init_symbol': f'__GLOBAL__sub_I_{COMPONENT}.cpp',
+        'entry_symbol': 'native_ilitek_touch_late_probe',
         'target': 'arm64-apple-ios17.0',
         'werror': True,
         'hardware_tested': False,

@@ -3,3 +3,5 @@
 01-el2-secondary-cpu-drop.patch
 02-mtk-ovl0-alpha-console.patch
 03-offline-ignition-blob.patch
+04-mtkufs-personality.patch
+05-ilitek-touch-late-init.patch

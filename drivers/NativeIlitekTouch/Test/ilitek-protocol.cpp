@@ -4,6 +4,7 @@
 // packet decoding, two's-complement checksums, trans_xy scaling, 10-slot
 // contact tracking, lift transitions, and error-release behavior).
 #include "../IlitekProtocol.h"
+#include "../MtkI2cV3.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -138,11 +139,59 @@ int main() {
     assert(frame.slots[1].x == 360u && frame.slots[1].y == 579u);
     assert(frame.slots[2].x == 719u && frame.slots[2].y == 1157u);
 
-    // 6. PANEL_INFO with trans_xy=1 switches back to 1:1 pixel coordinates.
+    // 6. PANEL_INFO with trans_xy=1 switches back to 1:1 pixel coordinates,
+    //    while keeping displayWidth/Height pinned to the 720x1158 HID Logical Maximum.
     panelReply[5] = 1u;
     assert(ilitek_parse_panel_info(panelReply, &cfg) == 1);
-    assert(cfg.transXy == 1u && cfg.rawMaxX == 719u && cfg.rawMaxY == 1157u);
+    assert(cfg.transXy == 1u && cfg.displayWidth == 720u && cfg.displayHeight == 1158u);
+    assert(cfg.rawMaxX == 719u && cfg.rawMaxY == 1157u);
 
-    std::printf("PASS ilitek-protocol: 0x5B(72B), 0x5A(43B), csum, trans_xy scaling, 10-slot tracker/lift/error-release\n");
+    // Non-matching PANEL_INFO geometry must still keep displayWidth/Height pinned
+    // to 720x1158 and scale rawMaxX/rawMaxY into [0..719]x[0..1157].
+    uint8_t altPanelReply[8] = {kIlitekCmdGetPanelInfo, 0x05u, 0xA0u, 0x09u, 0x0Cu, 0x01u, 0, 0};  // 1440x2316
+    assert(ilitek_parse_panel_info(altPanelReply, &cfg) == 1);
+    assert(cfg.displayWidth == 720u && cfg.displayHeight == 1158u);
+    assert(cfg.rawMaxX == 1439u && cfg.rawMaxY == 2315u);
+    assert(ilitek_scale_axis(1439u, cfg.rawMinX, cfg.rawMaxX, cfg.displayWidth) == 719u);
+    assert(ilitek_scale_axis(2315u, cfg.rawMinY, cfg.rawMaxY, cfg.displayHeight) == 1157u);
+
+    // 7. HID Report Descriptor must NOT emit an unimplemented Feature report item (0xB1).
+    for (size_t i = 0; i < sizeof(kIlitekHidReportDescriptor); ++i) {
+        assert(kIlitekHidReportDescriptor[i] != 0xB1u);
+    }
+
+    // 8. MT6789 I2C0 400 kHz fallback timing table & simulated MMIO clock ungate/timing capture.
+    const auto t0 = mtk_i2c_v3::fallbackTimingForI2cSel(0u);
+    assert(t0.timing == 0x001Bu && t0.ltiming == 0x0025u && t0.extConf == 0x1301u && t0.sdaTiming == 0x100Au);
+    const auto t1 = mtk_i2c_v3::fallbackTimingForI2cSel(1u);
+    assert(t1.timing == 0x040Cu && t1.ltiming == 0x0114u && t1.extConf == 0x3201u && t1.sdaTiming == 0x1005u);
+    const auto t2 = mtk_i2c_v3::fallbackTimingForI2cSel(2u);
+    assert(t2.timing == 0x0419u && t2.ltiming == 0x0123u && t2.extConf == 0x5801u && t2.sdaTiming == 0x100Au);
+    const auto t3 = mtk_i2c_v3::fallbackTimingForI2cSel(3u);
+    assert(t3.timing == t2.timing && t3.ltiming == t2.ltiming && t3.extConf == t2.extConf);
+
+    alignas(4) uint8_t fakeI2c[0x100] = {};
+    alignas(4) uint8_t fakeTop[0x100] = {};
+    alignas(4) uint8_t fakeInfra[0x100] = {};
+    alignas(4) uint8_t fakeImp[0x1000] = {};
+    mtk_i2c_v3::Controller ctrl;
+    ctrl.i2c = fakeI2c;
+    ctrl.topckgen = fakeTop;
+    ctrl.infraAo = fakeInfra;
+    ctrl.impWrap = fakeImp;
+    // Set CLK_CFG_10[9:8] = 2 (124.8 MHz) and leave I2C TIMING == 0 (LK uninitialized).
+    mtk_i2c_v3::write32(fakeTop, mtk_i2c_v3::kTopClkCfg10, 2u << mtk_i2c_v3::kTopClkCfg10SelShft);
+    ctrl.ungateClocks();
+    assert(mtk_i2c_v3::read32(fakeTop, mtk_i2c_v3::kTopClkCfg10Clr) == mtk_i2c_v3::kTopClkCfg10I2cPd);
+    assert(mtk_i2c_v3::read32(fakeTop, mtk_i2c_v3::kTopClkCfgUpdate1) == mtk_i2c_v3::kTopClkUpd1I2cBit);
+    assert(mtk_i2c_v3::read32(fakeInfra, mtk_i2c_v3::kInfra0CgClr) ==
+           (mtk_i2c_v3::kInfra0BitI2cPseudo | mtk_i2c_v3::kInfra0BitApDmaPsdo));
+    assert(mtk_i2c_v3::read32(fakeInfra, mtk_i2c_v3::kInfra5CgClr) == mtk_i2c_v3::kInfra5BitApDma);
+    assert(mtk_i2c_v3::read32(fakeImp, mtk_i2c_v3::kImpIicCgClr) == mtk_i2c_v3::kImpIicWBitI2c0);
+    ctrl.captureTiming();
+    assert(ctrl.savedTiming == 0x0419u && ctrl.savedLtiming == 0x0123u &&
+           ctrl.savedExtConf == 0x5801u && ctrl.savedSdaTiming == 0x100Au);
+
+    std::printf("PASS ilitek-protocol: 0x5B(72B), 0x5A(43B), csum, trans_xy scaling, pinned HID max, no Feature item, MT6789 I2C clocks/timing\n");
     return 0;
 }

@@ -25,16 +25,20 @@
 // "U" unknown, "B" blocker.  Every value not directly given by the spec is a
 // clearly marked TODO rather than an invented constant.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOBSD.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSKext.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
+#include <libkern/crypto/sha2.h>
 #include <libkern/libkern.h>
 #include <kern/clock.h>
 #include <kern/task.h>
@@ -46,6 +50,8 @@
 #pragma clang diagnostic ignored "-Wextern-c-compat"
 extern "C" {
 #define BSD_KERNEL_PRIVATE 1
+#include <sys/types.h>
+#include <sys/param.h>
 #include <sys/proc_internal.h>
 #include <sys/user.h>
 #include <sys/attr.h>
@@ -211,12 +217,14 @@ constexpr uint64_t kSipDevicePwrCtrl = 1ULL << 7;           // 0x80
 // Configurable LBA windows (4096-byte LBAs on LU2). All windows default to 0
 // (disabled) so CPDAY11 Android/Nura partitions (super, userdata, expdb) can
 // NEVER be exposed or overwritten unless explicitly configured via boot-args:
-//   mtkufs-root-lba / mtkufs-root-blocks
-//   mtkufs-cryptex-lba / mtkufs-cryptex-blocks
+//   mtkufs-root-lba / mtkufs-root-blocks / mtkufs-root-byte-offset (default 0; 17408 for SHNGROOT OS GPT)
+//   mtkufs-cryptex-lba / mtkufs-cryptex-blocks / mtkufs-cryptex-byte-offset (default 0)
 //   mtkufs-log-lba / mtkufs-log-blocks
 //   mtkufs-store-lba / mtkufs-store-blocks
 //   mtkufs-allow-write=1 (default 0: strictly read-only)
+//   mtkufs-owner-trust=1 (default 0: fail-closed for CONFIG_XNU_OWNER_* root/cache auth)
 native_mtkufs::WindowPolicy gWindowPolicy = {};
+constexpr char kRootVolumeUUID[] = "04769D26-2CA0-4825-B443-E2E5F88300F2";
 constexpr char kCryptexVolumeUUID[] = "8846FE78-2910-4297-AF97-D59BB6F8FC16";
 
 void loadWindowPolicyFromBootArgs()
@@ -227,9 +235,13 @@ void loadWindowPolicyFromBootArgs()
   val = 0;
   if (PE_parse_boot_argn("mtkufs-root-blocks", &val, sizeof(val))) gWindowPolicy.root.blocks = val;
   val = 0;
+  if (PE_parse_boot_argn("mtkufs-root-byte-offset", &val, sizeof(val))) gWindowPolicy.root.byteOffset = val;
+  val = 0;
   if (PE_parse_boot_argn("mtkufs-cryptex-lba", &val, sizeof(val))) gWindowPolicy.cryptex.firstLba = val;
   val = 0;
   if (PE_parse_boot_argn("mtkufs-cryptex-blocks", &val, sizeof(val))) gWindowPolicy.cryptex.blocks = val;
+  val = 0;
+  if (PE_parse_boot_argn("mtkufs-cryptex-byte-offset", &val, sizeof(val))) gWindowPolicy.cryptex.byteOffset = val;
   val = 0;
   if (PE_parse_boot_argn("mtkufs-log-lba", &val, sizeof(val))) gWindowPolicy.log.firstLba = val;
   val = 0;
@@ -241,6 +253,10 @@ void loadWindowPolicyFromBootArgs()
   uint32_t allowWrite = 0;
   if (PE_parse_boot_argn("mtkufs-allow-write", &allowWrite, sizeof(allowWrite))) {
     gWindowPolicy.allowWrite = (allowWrite == 1);
+  }
+  uint32_t ownerTrust = 0;
+  if (PE_parse_boot_argn("mtkufs-owner-trust", &ownerTrust, sizeof(ownerTrust))) {
+    gWindowPolicy.ownerTrust = (ownerTrust == 1);
   }
 }
 
@@ -556,10 +572,13 @@ class NativeMtkUfs : public IOService {
   // bLUWriteProtect of the selected LU.  Non-zero means the device rejects
   // WRITE(10) with sense data, so the expdb log writer must not even try.
   uint8_t unitWriteProtect = 0xFF;
-  // Media block i lives at LU2 LBA windowBaseLba + i.  The primary instance
-  // serves the `super` window (the OS root APFS container); the secondary one
-  // serves the Cryptex1,SystemOS container written to userdata.
+  // Media block i lives at byte offset windowBaseLba * 4096 + windowByteOffset + i * 4096.
+  // The primary instance serves the OS root APFS container; the secondary one
+  // serves the Cryptex1,SystemOS container.
   uint64_t windowBaseLba = 0;
+  uint64_t windowByteOffset = 0;
+  uint8_t windowSuperblockSha256[32] = {};
+  bool windowSuperblockHashed = false;
   bool secondaryWindow = false;
   IOService *ufsProvider = nullptr;
   uint32_t hwMajor = 2;
@@ -640,6 +659,9 @@ public:
   unsigned retryApfsMatch() { return setApfsMediaProperties(); }
   void kickApfsMatch();
   bool readWindowBlock(uint64_t lba, void *out) { return readDeviceBlocks(lba, 1, out); }
+  bool readWindowLogicalBlock(uint64_t logicalBlock, void *out4k);
+  bool hashWindowSuperblock();
+  bool authenticatesVolume(const char *uuid, uint8_t *manifestDigest) const;
   bool publishSecondaryWindow();
   void dumpGptEntries();
   // Optional console log window (bounded to gWindowPolicy.log, disabled by
@@ -2161,12 +2183,14 @@ bool NativeMtkUfs::readDescriptors()
   deviceCapacityBlocks = logicalBlocks ? logicalBlocks : (unitBytes / deviceBlockSize);
   if (native_mtkufs::isValidWindow(gWindowPolicy.root, deviceCapacityBlocks)) {
     windowBaseLba = gWindowPolicy.root.firstLba;
+    windowByteOffset = gWindowPolicy.root.byteOffset;
     deviceBlocks = gWindowPolicy.root.blocks;
     const uint64_t mediaBytes = deviceBlocks * deviceBlockSize;
     mediaSectors = mediaBytes / 512ULL;
     native_mtkufs_sectors = mediaSectors;
   } else {
     windowBaseLba = 0;
+    windowByteOffset = 0;
     deviceBlocks = 0;
     mediaSectors = 0;
     native_mtkufs_sectors = 0;
@@ -2184,14 +2208,15 @@ bool NativeMtkUfs::readDescriptors()
           static_cast<unsigned long long>(mediaSectors));
 
   // Keep media strictly within the explicitly configured root window bounds.
-  if (windowBaseLba && deviceBlocks && readDeviceBlocks(windowBaseLba, 1, dataBytesPtr)) {
+  if (windowBaseLba && deviceBlocks && readWindowLogicalBlock(0, dataBytesPtr)) {
     const uint8_t *nx = dataBytesPtr;
     if (nx[0x20] == 'N' && nx[0x21] == 'X' && nx[0x22] == 'S' && nx[0x23] == 'B') {
       const uint32_t nxBlockSize = getLe32(nx + 0x24);
       const uint64_t nxBlocks = getLe64(nx + 0x28);
-      kprintf("NativeMtkUfs: root window NXSB blockSize=%u nxBlocks=%llu windowBlocks=%llu\n",
+      kprintf("NativeMtkUfs: root window NXSB blockSize=%u nxBlocks=%llu windowBlocks=%llu byteOff=%llu\n",
               nxBlockSize, static_cast<unsigned long long>(nxBlocks),
-              static_cast<unsigned long long>(deviceBlocks));
+              static_cast<unsigned long long>(deviceBlocks),
+              static_cast<unsigned long long>(windowByteOffset));
     }
   }
 
@@ -2662,7 +2687,7 @@ IOReturn NativeMtkUfs::readSectors(uint64_t sector, uint32_t count, void *out)
     return kIOReturnBadArgument;
   }
 
-  const uint64_t byteStart = sector * 512ULL;
+  const uint64_t byteStart = windowByteOffset + sector * 512ULL;
   const uint64_t byteEnd = byteStart + static_cast<uint64_t>(count) * 512ULL;
   const uint32_t maxBlocks = kDataBytes / deviceBlockSize;
   if (maxBlocks == 0) {
@@ -3104,6 +3129,270 @@ extern "C" bool native_mtkufs_publish_cryptex(void)
   return gBlockMedia ? gBlockMedia->publishSecondaryWindow() : false;
 }
 
+bool NativeMtkUfs::readWindowLogicalBlock(uint64_t logicalBlock, void *out4k)
+{
+  if (!out4k || !deviceBlockSize || deviceBlockSize != native_mtkufs::kBlockSize) {
+    return false;
+  }
+  const native_mtkufs::LbaWindow w = {windowBaseLba, deviceBlocks, windowByteOffset};
+  uint64_t physLba = 0;
+  uint32_t physCount = 0;
+  uint32_t subOff = 0;
+  if (!native_mtkufs::logicalReadToPhysical(w, logicalBlock, 1U, kDataBytes / deviceBlockSize,
+                                            &physLba, &physCount, &subOff)) {
+    return false;
+  }
+  if (subOff == 0) {
+    return readDeviceBlocks(physLba, 1U, out4k);
+  }
+  if (!dataBytesPtr) {
+    return false;
+  }
+  NativeMtkUfs *io = (secondaryWindow && gBlockMedia && gBlockMedia != this) ? gBlockMedia : this;
+  const bool useGate = gUtpGate != nullptr;
+  if (useGate) {
+    utpGateLockTracked();
+  }
+  const bool ok = io->readDeviceBlocksRecovering(physLba, physCount, dataBytesPtr);
+  if (ok) {
+    memmove(out4k, dataBytesPtr + subOff, deviceBlockSize);
+  }
+  if (useGate) {
+    utpGateUnlockTracked();
+  }
+  return ok;
+}
+
+bool NativeMtkUfs::hashWindowSuperblock()
+{
+  uint8_t block0[4096];
+  if (!readWindowLogicalBlock(0, block0)) {
+    return false;
+  }
+  const bool nxsb = block0[0x20] == 'N' && block0[0x21] == 'X' &&
+                    block0[0x22] == 'S' && block0[0x23] == 'B';
+  SHA256_CTX ctx;
+  SHA256_Init(&ctx);
+  SHA256_Update(&ctx, block0, sizeof(block0));
+  SHA256_Final(windowSuperblockSha256, &ctx);
+  windowSuperblockHashed = nxsb;
+  kprintf("NativeMtkUfs: %s window lba=%llu blocks=%llu byteOff=%llu magic@0x20=%c%c%c%c nxsb=%u\n",
+          secondaryWindow ? "cryptex" : "root",
+          static_cast<unsigned long long>(windowBaseLba),
+          static_cast<unsigned long long>(deviceBlocks),
+          static_cast<unsigned long long>(windowByteOffset),
+          block0[0x20] ? block0[0x20] : '.', block0[0x21] ? block0[0x21] : '.',
+          block0[0x22] ? block0[0x22] : '.', block0[0x23] ? block0[0x23] : '.',
+          nxsb ? 1U : 0U);
+  return nxsb;
+}
+
+bool NativeMtkUfs::authenticatesVolume(const char *uuid, uint8_t *manifestDigest) const
+{
+  if (!gWindowPolicy.ownerTrust || !online || !utpReady || !windowSuperblockHashed ||
+      !uuid || strlen(uuid) != 36) {
+    return false;
+  }
+  const char *expected = secondaryWindow ? kCryptexVolumeUUID : kRootVolumeUUID;
+  if (strcmp(uuid, expected) != 0) {
+    return false;
+  }
+  if (manifestDigest) {
+    static const char domain[] = "NativeMtkUfs.OwnerWindow.v1";
+    const uint8_t role = secondaryWindow ? 2U : 1U;
+    SHA384_CTX ctx;
+    SHA384_Init(&ctx);
+    SHA384_Update(&ctx, domain, sizeof(domain));
+    SHA384_Update(&ctx, &role, sizeof(role));
+    SHA384_Update(&ctx, &windowBaseLba, sizeof(windowBaseLba));
+    SHA384_Update(&ctx, &deviceBlocks, sizeof(deviceBlocks));
+    SHA384_Update(&ctx, &windowByteOffset, sizeof(windowByteOffset));
+    SHA384_Update(&ctx, uuid, 36);
+    SHA384_Update(&ctx, windowSuperblockSha256, sizeof(windowSuperblockSha256));
+    SHA384_Final(manifestDigest, &ctx);
+  }
+  return true;
+}
+
+// Upstream NativeVirtioBlock weak hook (-1 = not a UFS window, 1/0 = auth decision).
+extern "C" int native_ufs_block_authenticates(IOService *provider, const char *uuid,
+                                              uint8_t *manifestDigest)
+{
+  if (!provider) {
+    return -1;
+  }
+  if (provider == gBlockMedia) {
+    return gBlockMedia->authenticatesVolume(uuid, manifestDigest) ? 1 : 0;
+  }
+  if (provider == gCryptexMedia) {
+    return gCryptexMedia->authenticatesVolume(uuid, manifestDigest) ? 1 : 0;
+  }
+  return -1;
+}
+
+namespace {
+
+int mtkufsVerifiedVolumeQuery(dev_t device, const char *expectedUUID, uint8_t *manifestDigest)
+{
+  OSDictionary *matching = IOService::serviceMatching("IOMedia");
+  OSDictionary *properties = OSDictionary::withCapacity(2);
+  OSNumber *mjr = OSNumber::withNumber(static_cast<unsigned>(major(static_cast<uint32_t>(device))), 32);
+  OSNumber *mnr = OSNumber::withNumber(static_cast<unsigned>(minor(static_cast<uint32_t>(device))), 32);
+  if (!matching || !properties || !mjr || !mnr) {
+    OSSafeReleaseNULL(mnr);
+    OSSafeReleaseNULL(mjr);
+    OSSafeReleaseNULL(properties);
+    OSSafeReleaseNULL(matching);
+    return 0;
+  }
+  const bool ready = properties->setObject(kIOBSDMajorKey, mjr) &&
+                     properties->setObject(kIOBSDMinorKey, mnr) &&
+                     matching->setObject("IOPropertyMatch", properties);
+  mnr->release();
+  mjr->release();
+  properties->release();
+  OSIterator *iterator = ready ? IOService::getMatchingServices(matching) : nullptr;
+  matching->release();
+  if (!iterator) {
+    return 0;
+  }
+  bool authenticated = false;
+  unsigned matches = 0;
+  while (OSObject *object = iterator->getNextObject()) {
+    IOService *media = OSDynamicCast(IOService, object);
+    if (!media) continue;
+    if (++matches != 1) {
+      authenticated = false;
+      break;
+    }
+    OSString *uuid = OSDynamicCast(OSString, media->getProperty("UUID"));
+    if (!uuid || uuid->getLength() != 36 ||
+        (expectedUUID && strcmp(expectedUUID, uuid->getCStringNoCopy()) != 0)) {
+      continue;
+    }
+    unsigned depth = 0;
+    for (IOService *provider = media; provider && depth < 64;
+         provider = provider->getProvider()) {
+      ++depth;
+      const int ufs = native_ufs_block_authenticates(provider, uuid->getCStringNoCopy(), manifestDigest);
+      if (ufs >= 0) {
+        authenticated = (ufs == 1);
+        break;
+      }
+    }
+  }
+  iterator->release();
+  if (!authenticated || matches != 1) {
+    if (manifestDigest) {
+      bzero(manifestDigest, SHA384_DIGEST_LENGTH);
+    }
+    return 0;
+  }
+  return 1;
+}
+
+int mtkufsLookupVerifiedVolumeOnce(const char *uuid, dev_t *device, char *path, size_t size)
+{
+  OSDictionary *matching = IOService::serviceMatching("IOMedia");
+  OSDictionary *properties = OSDictionary::withCapacity(1);
+  OSString *wanted = OSString::withCString(uuid);
+  if (!matching || !properties || !wanted) {
+    OSSafeReleaseNULL(wanted);
+    OSSafeReleaseNULL(properties);
+    OSSafeReleaseNULL(matching);
+    return 0;
+  }
+  const bool ready = properties->setObject("UUID", wanted) &&
+                     matching->setObject("IOPropertyMatch", properties);
+  wanted->release();
+  properties->release();
+  OSIterator *iterator = ready ? IOService::getMatchingServices(matching) : nullptr;
+  matching->release();
+  if (!iterator) {
+    return 0;
+  }
+  unsigned matches = 0;
+  bool authenticated = false;
+  dev_t candidate = NODEV;
+  char candidatePath[64] = {};
+  while (OSObject *object = iterator->getNextObject()) {
+    IOService *media = OSDynamicCast(IOService, object);
+    if (!media) continue;
+    if (++matches != 1) {
+      authenticated = false;
+      break;
+    }
+    OSString *identity = OSDynamicCast(OSString, media->getProperty("UUID"));
+    OSString *name = OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey));
+    OSNumber *mjr = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMajorKey));
+    OSNumber *mnr = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMinorKey));
+    if (!identity || strcmp(identity->getCStringNoCopy(), uuid) != 0 ||
+        !name || !mjr || !mnr || !name->getLength() ||
+        name->getLength() >= sizeof(candidatePath) - 6 ||
+        name->getLength() >= size - 6 ||
+        mjr->unsigned64BitValue() > 255 || mnr->unsigned64BitValue() > 0xffffff) {
+      continue;
+    }
+    candidate = static_cast<dev_t>(makedev(mjr->unsigned32BitValue(), mnr->unsigned32BitValue()));
+    if (!mtkufsVerifiedVolumeQuery(candidate, uuid, nullptr)) {
+      continue;
+    }
+    snprintf(candidatePath, sizeof(candidatePath), "/dev/%s", name->getCStringNoCopy());
+    authenticated = true;
+  }
+  iterator->release();
+  if (!authenticated || matches != 1) {
+    return 0;
+  }
+  *device = candidate;
+  strlcpy(path, candidatePath, size);
+  return 1;
+}
+
+}  // namespace
+
+// Weak definitions satisfy upstream CONFIG_XNU_OWNER_* patches directly when
+// NativeMtkUfs is linked standalone (without NativeVirtioBlock), while yielding
+// cleanly to NativeVirtioBlock's strong definitions when both are linked.
+extern "C" __attribute__((weak)) int native_verified_block_root_authorized(dev_t device)
+{
+  return mtkufsVerifiedVolumeQuery(device, nullptr, nullptr);
+}
+
+extern "C" __attribute__((weak)) int native_verified_block_manifest_sha384(
+    dev_t device, const char *uuid, uint8_t digest[48])
+{
+  if (!digest) return 0;
+  bzero(digest, SHA384_DIGEST_LENGTH);
+  if (!uuid || strlen(uuid) != 36) return 0;
+  return mtkufsVerifiedVolumeQuery(device, uuid, digest);
+}
+
+extern "C" __attribute__((weak)) int native_verified_block_volume_device(
+    const char *uuid, dev_t *device, char *path, size_t size)
+{
+  if (!uuid || !device || !path || size < 6 || strlen(uuid) != 36) return 0;
+  *device = NODEV;
+  path[0] = 0;
+  if (mtkufsLookupVerifiedVolumeOnce(uuid, device, path, size)) {
+    return 1;
+  }
+  // Bounded wait when SystemOS's AppleAPFSContainerScheme is still finishing
+  // attachment right after root mount.
+  if (gCryptexPublished && gCryptexMedia && strcmp(uuid, kCryptexVolumeUUID) == 0) {
+    for (unsigned attempt = 0; attempt < 40; ++attempt) {
+      if (gCryptexMedia->retryApfsMatch() == 0) {
+        gCryptexMedia->kickApfsMatch();
+      }
+      IOSleep(250);
+      if (mtkufsLookupVerifiedVolumeOnce(uuid, device, path, size)) {
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
 extern "C" int native_ufs_log_open(uint64_t *firstLba, uint64_t *blocks, const char **why)
 {
   const char *reason = "";
@@ -3446,7 +3735,11 @@ bool NativeMtkUfs::publishSecondaryWindow()
       !deviceCapacityBlocks || !native_mtkufs::isValidWindow(gWindowPolicy.cryptex, deviceCapacityBlocks)) {
     return false;
   }
-  (void)publishCryptexBlockDev();
+  uint32_t legacyCryptexBdev = 0;
+  if (PE_parse_boot_argn("mtkufs-legacy-cryptex-bdev", &legacyCryptexBdev, sizeof(legacyCryptexBdev)) &&
+      legacyCryptexBdev == 1) {
+    (void)publishCryptexBlockDev();
+  }
   NativeMtkUfs *second = new NativeMtkUfs;
   if (!second || !second->init()) {
     if (second) second->release();
@@ -3454,6 +3747,7 @@ bool NativeMtkUfs::publishSecondaryWindow()
   }
   second->secondaryWindow = true;
   second->windowBaseLba = gWindowPolicy.cryptex.firstLba;
+  second->windowByteOffset = gWindowPolicy.cryptex.byteOffset;
   second->deviceBlockSize = deviceBlockSize;
   second->deviceCapacityBlocks = deviceCapacityBlocks;
   second->deviceBlocks = gWindowPolicy.cryptex.blocks;
@@ -3479,15 +3773,18 @@ bool NativeMtkUfs::publishSecondaryWindow()
     second->release();
     return false;
   }
+  (void)second->hashWindowSuperblock();
   IOService *parent = ufsProvider ? ufsProvider : this;
   if (!second->attach(parent) || !second->installBlockMediaDispatch()) {
     second->release();
     return false;
   }
   (void)second->start(parent);
-  second->registerService();
   gCryptexMedia = second;
   gCryptexPublished = true;
+  second->registerService();
+  IOSleep(100);
+  second->setApfsMediaProperties();
   thread_t t = nullptr;
   if (kernel_thread_start(cryptexAttachThread, second, &t) == KERN_SUCCESS) thread_deallocate(t);
   t = nullptr;
@@ -3556,17 +3853,7 @@ bool NativeMtkUfs::start(IOService *provider)
     return true;
   }
 
-  if (readDeviceBlocks(windowBaseLba, 1, dataBytesPtr)) {
-    const uint8_t *w = dataBytesPtr;
-    const bool nxsb = w[0x20] == 'N' && w[0x21] == 'X' &&
-                      w[0x22] == 'S' && w[0x23] == 'B';
-    kprintf("NativeMtkUfs: root window lba=%llu blocks=%llu magic@0x20=%c%c%c%c nxsb=%u\n",
-            static_cast<unsigned long long>(windowBaseLba),
-            static_cast<unsigned long long>(deviceBlocks),
-            w[0x20] ? w[0x20] : '.', w[0x21] ? w[0x21] : '.',
-            w[0x22] ? w[0x22] : '.', w[0x23] ? w[0x23] : '.',
-            nxsb ? 1U : 0U);
-  }
+  (void)hashWindowSuperblock();
 
   // Stage 10: publish the explicitly configured read-only APFS container window.
   if (!installBlockMediaDispatch()) {
@@ -3577,18 +3864,25 @@ bool NativeMtkUfs::start(IOService *provider)
   IOSleep(100);
   setApfsMediaProperties();
   native_mtkufs_stage = 10;
+  if (native_mtkufs::isValidWindow(gWindowPolicy.cryptex, deviceCapacityBlocks)) {
+    if (!publishSecondaryWindow()) {
+      kprintf("NativeMtkUfs: WARNING secondary cryptex window publish failed\n");
+    }
+  }
   {
     thread_t snapshotThread = nullptr;
     if (kernel_thread_start(mediaSnapshotThread, nullptr, &snapshotThread) == KERN_SUCCESS) {
       thread_deallocate(snapshotThread);
     }
   }
-  kprintf("NativeMtkUfs: stage 10 media published: lba=%llu blocks=%llu (%llu 512-byte sectors), "
-          "blockSize=%u, read-only (allowWrite=%u)\n",
+  kprintf("NativeMtkUfs: stage 10 media published: lba=%llu blocks=%llu byteOff=%llu (%llu 512-byte sectors), "
+          "blockSize=%u, read-only (allowWrite=%u ownerTrust=%u cryptex=%u)\n",
           static_cast<unsigned long long>(windowBaseLba),
           static_cast<unsigned long long>(deviceBlocks),
+          static_cast<unsigned long long>(windowByteOffset),
           static_cast<unsigned long long>(mediaSectors),
-          deviceBlockSize, gWindowPolicy.allowWrite ? 1U : 0U);
+          deviceBlockSize, gWindowPolicy.allowWrite ? 1U : 0U,
+          gWindowPolicy.ownerTrust ? 1U : 0U, gCryptexPublished ? 1U : 0U);
   return true;
 }
 
@@ -3652,20 +3946,33 @@ IOReturn NativeMtkUfs::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block
   }
 
   const uint64_t totalBytes = count * deviceBlockSize;
-  const uint32_t maxBlocks = kDataBytes / deviceBlockSize;
+  const uint32_t maxPhysBlocks = kDataBytes / deviceBlockSize;
+  const native_mtkufs::LbaWindow activeWindow = {windowBaseLba, deviceBlocks, windowByteOffset};
+  const uint32_t subOff = static_cast<uint32_t>(windowByteOffset % deviceBlockSize);
+  const uint32_t maxLogicalBlocks = subOff ? (maxPhysBlocks > 1U ? maxPhysBlocks - 1U : 0U) : maxPhysBlocks;
+  if (maxLogicalBlocks == 0) {
+    return kIOReturnBadArgument;
+  }
   uint64_t done = 0;
   IOReturn result = kIOReturnSuccess;
 
   IOLockLock(gate);
   while (done < totalBytes) {
     const uint64_t remaining = totalBytes - done;
-    const uint32_t blocks = (remaining / deviceBlockSize > maxBlocks)
-                                ? maxBlocks
+    const uint32_t blocks = (remaining / deviceBlockSize > maxLogicalBlocks)
+                                ? maxLogicalBlocks
                                 : static_cast<uint32_t>(remaining / deviceBlockSize);
     const uint32_t chunk = blocks * deviceBlockSize;
-    // Plan A: the published media is one window of LU2, so every media block
-    // maps to LU2 block windowBaseLba + block.
-    const uint64_t lba = windowBaseLba + block + done / deviceBlockSize;
+    uint64_t lba = 0;
+    uint32_t physBlocks = 0;
+    uint32_t chunkSubOff = 0;
+    if (!native_mtkufs::logicalReadToPhysical(activeWindow, block + done / deviceBlockSize,
+                                              blocks, maxPhysBlocks,
+                                              &lba, &physBlocks, &chunkSubOff)) {
+      result = kIOReturnBadArgument;
+      break;
+    }
+    const uint32_t physBytes = physBlocks * deviceBlockSize;
     /* fb147 ROOT FIX for the read-corruption storms (fb138-fb145): the old
      * flow released the UTP gate inside readDeviceBlocks() and only THEN
      * copied the shared DMA bounce out to the request.  A concurrent request
@@ -3680,12 +3987,12 @@ IOReturn NativeMtkUfs::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block
     if (useGate) {
       utpGateLockTracked();
     }
-    bool chunkOk = io->readDeviceBlocksLocked(lba, blocks, dataBytesPtr);
+    bool chunkOk = io->readDeviceBlocksLocked(lba, physBlocks, dataBytesPtr);
     if (chunkOk && readVerifyEnabled()) {
-      if (io->readDeviceBlocksLocked(lba, blocks, gVerifyChunk)) {
+      if (io->readDeviceBlocksLocked(lba, physBlocks, gVerifyChunk)) {
         gVerifyChecked++;
-        if (memcmp(dataBytesPtr, gVerifyChunk, chunk) != 0) {
-          for (uint32_t b = 0; b < blocks; ++b) {
+        if (memcmp(dataBytesPtr, gVerifyChunk, physBytes) != 0) {
+          for (uint32_t b = 0; b < physBlocks; ++b) {
             uint8_t *first = dataBytesPtr + static_cast<uint64_t>(b) * 4096;
             const uint8_t *second = gVerifyChunk + static_cast<uint64_t>(b) * 4096;
             if (memcmp(first, second, 4096) == 0) {
@@ -3722,7 +4029,7 @@ IOReturn NativeMtkUfs::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block
     } else {
       gVerifyChecked++;
     }
-    if (chunkOk && buffer->writeBytes(done, dataBytesPtr, chunk) != chunk) {
+    if (chunkOk && buffer->writeBytes(done, dataBytesPtr + chunkSubOff, chunk) != chunk) {
       chunkOk = false;
       result = kIOReturnIOError;
     }
@@ -3735,7 +4042,7 @@ IOReturn NativeMtkUfs::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block
       }
       break;
     }
-    patchMediaSectors(lba, blocks, dataBytesPtr);
+    patchMediaSectors(lba, blocks, dataBytesPtr + chunkSubOff);
     done += chunk;
   }
   IOLockUnlock(gate);

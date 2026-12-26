@@ -13,7 +13,9 @@
 // Boot arguments:
 //   ilitek-touch=0       Disable driver completely (default: 1)
 //   ilitek-poll-ms=N     Workloop poll period in ms, 4..50 (default: 8 -> 125 Hz)
-//   ilitek-int-gate=0    Poll I2C unconditionally even when GPIO9 is high (default: 1)
+//   ilitek-int-gate=1    Optional GPIO9 low-level gate before I2C reads (default: 0;
+//                        GPIO9 is falling-edge pulsed on CPDAY11 so unconditional
+//                        polling avoids missing initial tap pulses)
 //   ilitek-query-info=0  Skip non-destructive TP_INFO / PANEL_INFO queries (default: 1)
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -83,10 +85,12 @@ private:
     IOMemoryMap *i2cMap = nullptr;
     IOMemoryMap *dmaMap = nullptr;
     IOMemoryMap *impWrapMap = nullptr;
+    IOMemoryMap *topckgenMap = nullptr;
     IOMemoryMap *infraAoMap = nullptr;
     IOMemoryMap *pioMap = nullptr;
 
     IOBufferMemoryDescriptor *dmaBounceDesc = nullptr;
+    bool dmaBouncePrepared = false;
     uint8_t *dmaBounceVirt = nullptr;
     uint64_t dmaBouncePhys = 0;
 
@@ -101,8 +105,8 @@ private:
     native_ilitek::IlitekContactTracker tracker;
 
     uint32_t pollPeriodMs = kDefaultPollMs;
-    bool intGateEnabled = true;
-    bool running = false;
+    bool intGateEnabled = false;
+    volatile uint32_t running = 0u;
 
     void releaseResources();
     bool mapHardware();
@@ -111,6 +115,8 @@ private:
     void queryPanelInfo();
     void emitHidReport(const native_ilitek::IlitekHidReport &rep);
     void pollOnce();
+    static IOReturn stopOnWorkLoop(OSObject *owner, void *arg0, void *arg1,
+                                   void *arg2, void *arg3);
     static void pollTimerFired(OSObject *owner, IOTimerEventSource *sender);
 
 public:
@@ -123,6 +129,20 @@ public:
 };
 
 OSDefineMetaClassAndStructors(NativeIlitekTouch, IOHIDDevice)
+
+// Deferred instantiation factory for callers invoked after prelinked IOHIDFamily
+// has constructed IOHIDDevice::gMetaClass and run __GLOBAL__sub_I_NativeIlitekTouch.cpp.
+extern "C" IOService *native_ilitek_touch_allocate(void) {
+    NativeIlitekTouch *device = new NativeIlitekTouch;
+    if (!device) {
+        return nullptr;
+    }
+    if (!device->init()) {
+        device->release();
+        return nullptr;
+    }
+    return device;
+}
 
 OSString *NativeIlitekTouch::newTransportString() const {
     return OSString::withCString("I2C");
@@ -151,6 +171,7 @@ bool NativeIlitekTouch::mapHardware() {
     i2cMap = mapMmioWindow(mtk_i2c_v3::kI2c0PhysBase, mtk_i2c_v3::kI2c0PhysSize);
     dmaMap = mapMmioWindow(mtk_i2c_v3::kApdmaPagePhysBase, mtk_i2c_v3::kApdmaPagePhysSize);
     impWrapMap = mapMmioWindow(mtk_i2c_v3::kImpIicWrapWPhys, mtk_i2c_v3::kImpIicWrapWSize);
+    topckgenMap = mapMmioWindow(mtk_i2c_v3::kTopckgenPhys, mtk_i2c_v3::kTopckgenSize);
     infraAoMap = mapMmioWindow(mtk_i2c_v3::kInfraAoPhys, mtk_i2c_v3::kInfraAoSize);
     pioMap = mapMmioWindow(mtk_i2c_v3::kPioPhysBase, mtk_i2c_v3::kPioPhysSize);
 
@@ -170,6 +191,7 @@ bool NativeIlitekTouch::mapHardware() {
     if (dmaBounceDesc->prepare(kIODirectionInOut) != kIOReturnSuccess) {
         return false;
     }
+    dmaBouncePrepared = true;
     dmaBounceVirt = static_cast<uint8_t *>(dmaBounceDesc->getBytesNoCopy());
     dmaBouncePhys = static_cast<uint64_t>(dmaBounceDesc->getPhysicalAddress());
     if (!dmaBounceVirt || dmaBouncePhys == 0u ||
@@ -194,6 +216,9 @@ bool NativeIlitekTouch::mapHardware() {
     bus.dma = reinterpret_cast<volatile uint8_t *>(dmaMap->getVirtualAddress()) +
               mtk_i2c_v3::kApdmaI2c0Offset;
     bus.impWrap = reinterpret_cast<volatile uint8_t *>(impWrapMap->getVirtualAddress());
+    bus.topckgen = topckgenMap
+        ? reinterpret_cast<volatile uint8_t *>(topckgenMap->getVirtualAddress())
+        : nullptr;
     bus.infraAo = reinterpret_cast<volatile uint8_t *>(infraAoMap->getVirtualAddress());
     bus.pio = pioMap ? reinterpret_cast<volatile uint8_t *>(pioMap->getVirtualAddress()) : nullptr;
     bus.delayUs = ilitekDelayUs;
@@ -273,7 +298,7 @@ void NativeIlitekTouch::emitHidReport(const native_ilitek::IlitekHidReport &rep)
 }
 
 void NativeIlitekTouch::pollOnce() {
-    if (!running) {
+    if (__atomic_load_n(&running, __ATOMIC_ACQUIRE) == 0u) {
         return;
     }
     // When GPIO9 INT gating is enabled, only read I2C if INT is asserted low
@@ -317,13 +342,31 @@ void NativeIlitekTouch::pollOnce() {
     }
 }
 
+IOReturn NativeIlitekTouch::stopOnWorkLoop(OSObject *owner, void *, void *, void *, void *) {
+    NativeIlitekTouch *self = OSDynamicCast(NativeIlitekTouch, owner);
+    if (!self) {
+        return kIOReturnBadArgument;
+    }
+    __atomic_store_n(&self->running, 0u, __ATOMIC_RELEASE);
+    if (self->pollTimer) {
+        self->pollTimer->cancelTimeout();
+        self->pollTimer->disable();
+    }
+    native_ilitek::IlitekHidReport liftRep;
+    if (native_ilitek::ilitek_tracker_release_all(&self->tracker, &liftRep)) {
+        native_ilitek_contacts_down = 0u;
+        self->emitHidReport(liftRep);
+    }
+    return kIOReturnSuccess;
+}
+
 void NativeIlitekTouch::pollTimerFired(OSObject *owner, IOTimerEventSource *sender) {
     NativeIlitekTouch *self = OSDynamicCast(NativeIlitekTouch, owner);
-    if (!self || !self->running) {
+    if (!self || __atomic_load_n(&self->running, __ATOMIC_ACQUIRE) == 0u) {
         return;
     }
     self->pollOnce();
-    if (sender && self->running) {
+    if (sender && __atomic_load_n(&self->running, __ATOMIC_ACQUIRE) != 0u) {
         sender->setTimeoutMS(self->pollPeriodMs);
     }
 }
@@ -343,7 +386,7 @@ bool NativeIlitekTouch::start(IOService *provider) {
     }
     pollPeriodMs = pollMs;
 
-    uint32_t intGate = 1u;
+    uint32_t intGate = 0u;
     PE_parse_boot_argn("ilitek-int-gate", &intGate, sizeof(intGate));
     intGateEnabled = (intGate != 0u);
 
@@ -395,7 +438,7 @@ bool NativeIlitekTouch::start(IOService *provider) {
         return false;
     }
 
-    running = true;
+    __atomic_store_n(&running, 1u, __ATOMIC_RELEASE);
     pollTimer->setTimeoutMS(pollPeriodMs);
     native_ilitek_stage = 5u;
     IOLog("NativeIlitekTouch: started (poll=%ums int_gate=%u)\n",
@@ -404,14 +447,10 @@ bool NativeIlitekTouch::start(IOService *provider) {
 }
 
 void NativeIlitekTouch::stop(IOService *provider) {
-    running = false;
-    if (pollTimer) {
-        pollTimer->cancelTimeout();
-    }
-    native_ilitek::IlitekHidReport liftRep;
-    if (native_ilitek::ilitek_tracker_release_all(&tracker, &liftRep)) {
-        native_ilitek_contacts_down = 0u;
-        emitHidReport(liftRep);
+    if (workLoop) {
+        workLoop->runAction(&NativeIlitekTouch::stopOnWorkLoop, this);
+    } else {
+        __atomic_store_n(&running, 0u, __ATOMIC_RELEASE);
     }
     IOHIDDevice::stop(provider);
     releaseResources();
@@ -423,11 +462,14 @@ void NativeIlitekTouch::free() {
 }
 
 void NativeIlitekTouch::releaseResources() {
-    running = false;
+    __atomic_store_n(&running, 0u, __ATOMIC_RELEASE);
     if (pollTimer) {
-        pollTimer->cancelTimeout();
         if (workLoop) {
+            workLoop->runAction(&NativeIlitekTouch::stopOnWorkLoop, this);
             workLoop->removeEventSource(pollTimer);
+        } else {
+            pollTimer->cancelTimeout();
+            pollTimer->disable();
         }
         OSSafeReleaseNULL(pollTimer);
     }
@@ -435,13 +477,17 @@ void NativeIlitekTouch::releaseResources() {
     OSSafeReleaseNULL(reportDesc);
     reportBuf = nullptr;
     if (dmaBounceDesc) {
-        dmaBounceDesc->complete(kIODirectionInOut);
+        if (dmaBouncePrepared) {
+            dmaBounceDesc->complete(kIODirectionInOut);
+            dmaBouncePrepared = false;
+        }
         OSSafeReleaseNULL(dmaBounceDesc);
     }
     dmaBounceVirt = nullptr;
     dmaBouncePhys = 0u;
     OSSafeReleaseNULL(pioMap);
     OSSafeReleaseNULL(infraAoMap);
+    OSSafeReleaseNULL(topckgenMap);
     OSSafeReleaseNULL(impWrapMap);
     OSSafeReleaseNULL(dmaMap);
     OSSafeReleaseNULL(i2cMap);

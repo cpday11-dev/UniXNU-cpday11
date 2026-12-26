@@ -1,0 +1,18 @@
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -102,4 +102,13 @@
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+     "     'IOProbeScore'    = 500:32;"
+     "   }"
++#endif
++#if defined(XNU_NATIVE_MTKUFS) && XNU_NATIVE_MTKUFS
++    "   ,{"
++    "     'IOClass'         = NativeMtkUfs;"
++    "     'IOMatchCategory' = NativeMtkUfs;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOResourceMatch' = IOBSD;"
++    "     'IOProbeScore'    = 1000:32;"
++    "   }"
+ #endif
+     ")";

@@ -1,0 +1,53 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1314,6 +1314,13 @@ bsd_autoconf(void)
+ 	extern void native_legacy_display_late_probe(void);
+ 	native_legacy_display_late_probe();
+ #endif
++#if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_ILITEK_TOUCH) && XNU_NATIVE_ILITEK_TOUCH
++	/* Start Coolpad CPDAY11 IL79505A HID touch after IOBSD publication so
++	 * prelinked IOHIDFamily can be loaded safely before late metaclass registration.
++	 */
++	extern void native_ilitek_touch_late_probe(void);
++	native_ilitek_touch_late_probe();
++#endif
+ 	return result;
+ }
+ 
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -17005,3 +17005,32 @@ sysctl_willuserspacereboot
+ static SYSCTL_PROC(_kern, OID_AUTO, willuserspacereboot,
+     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+     NULL, 0, sysctl_willuserspacereboot, "I", "");
++
++#if DEVELOPMENT || DEBUG
++extern "C" OSReturn OSKextRegisterBoardClasses(const char *kmodName, void (*initFn)(void));
++
++/* Register late-initialized board IOService metaclasses while holding sKextLock
++ * before OSMetaClass::preModLoad(), preserving XNU's sKextLock -> OSMetaClass
++ * lock ordering and preventing boot deadlocks against concurrent kext loads.
++ */
++extern "C" OSReturn
++OSKextRegisterBoardClasses(const char *kmodName, void (*initFn)(void))
++{
++	if (!kmodName || !initFn) {
++		return kOSKextReturnInvalidArgument;
++	}
++	if (!sKextLock) {
++		return kOSKextReturnInternalError;
++	}
++	IORecursiveLockLock(sKextLock);
++	void *handle = OSMetaClass::preModLoad(kmodName);
++	if (!handle) {
++		IORecursiveLockUnlock(sKextLock);
++		return kOSKextReturnNoMemory;
++	}
++	initFn();
++	OSReturn status = OSMetaClass::postModLoad(handle);
++	IORecursiveLockUnlock(sKextLock);
++	return status;
++}
++#endif

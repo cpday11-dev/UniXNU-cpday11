@@ -147,8 +147,9 @@ static inline int ilitek_parse_tp_info(const uint8_t buf[16], IlitekPanelConfig 
     return 1;
 }
 
-// Parse PANEL_INFO (0x29) 8-byte reply. When trans_xy != 0, firmware reports
-// coordinates directly in pixel space [0..panelWidth-1] x [0..panelHeight-1].
+// Parse PANEL_INFO (0x29) 8-byte reply. Keeps cfg->displayWidth/Height pinned
+// to the HID report descriptor's fixed 720x1158 logical range (0..719 x 0..1157)
+// and updates only the raw coordinate bounds / transXy flag.
 static inline int ilitek_parse_panel_info(const uint8_t buf[8], IlitekPanelConfig *cfg) {
     if (!buf || !cfg || buf[0] != kIlitekCmdGetPanelInfo) {
         return 0;
@@ -157,8 +158,6 @@ static inline int ilitek_parse_panel_info(const uint8_t buf[8], IlitekPanelConfi
     const uint16_t panelH = ilitek_get_be16(buf + 3);
     const uint8_t transXy = buf[5];
     if (panelW > 0u && panelH > 0u && panelW <= 4096u && panelH <= 4096u) {
-        cfg->displayWidth = panelW;
-        cfg->displayHeight = panelH;
         if (transXy != 0u) {
             cfg->rawMinX = 0u;
             cfg->rawMinY = 0u;
@@ -378,8 +377,6 @@ static const uint8_t kIlitekHidReportDescriptor[] = {
       0x75u, 0x08u,           // Report Size (8)
       0x95u, 0x01u,           // Report Count (1)
       0x81u, 0x02u,           // Input (Data, Var, Abs)
-      0x09u, 0x55u,           // Usage (Contact Count Maximum)
-      0xB1u, 0x02u,           // Feature (Data, Var, Abs)
     0xC0u                     // End Collection
 };
 
