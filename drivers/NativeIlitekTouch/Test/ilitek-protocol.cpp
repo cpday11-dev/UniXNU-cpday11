@@ -303,6 +303,28 @@ int main() {
     assert(validMask == (mtk_i2c_v3::kBtnHomeBit | mtk_i2c_v3::kBtnVolUpBit));
     assert(rawBtn == mtk_i2c_v3::kBtnHomeBit);
 
-    std::printf("PASS ilitek-protocol: 0x5B/0x5A, 0..32767 norm, TouchValid+uniqueIDs, Report1+2, debouncer, MT6789 pins/timing/EINT9/buttons\n");
+    // Shared PMIC wrapper callback (mtk_pwrap_read16) overrides raw pwrap MMIO
+    // so NativeIlitekTouch never touches SWINF2 directly when NativeMtkPwrap is linked.
+    static uint16_t gMockPmicReg = 0u;
+    static uint32_t gMockPmicCalls = 0u;
+    gMockPmicReg = 0u;
+    gMockPmicCalls = 0u;
+    ctrl.pwrap = nullptr;
+    ctrl.readPmic16 = [](uint16_t reg, uint16_t *outVal) -> bool {
+        gMockPmicReg = reg;
+        gMockPmicCalls++;
+        // Active-low: Power pressed (bit 1 == 0), VolDown released (bit 3 == 1).
+        *outVal = static_cast<uint16_t>(mtk_i2c_v3::kMt6358VolDownBit);
+        return true;
+    };
+    validMask = 0u;
+    const uint8_t rawBtnPmic = ctrl.sampleButtons(&validMask);
+    assert(gMockPmicCalls == 1u && gMockPmicReg == mtk_i2c_v3::kMt6358TopStatus);
+    assert(validMask == (mtk_i2c_v3::kBtnHomeBit | mtk_i2c_v3::kBtnVolUpBit |
+                         mtk_i2c_v3::kBtnPowerBit | mtk_i2c_v3::kBtnVolDownBit));
+    assert(rawBtnPmic == (mtk_i2c_v3::kBtnHomeBit | mtk_i2c_v3::kBtnPowerBit));
+    ctrl.readPmic16 = nullptr;
+
+    std::printf("PASS ilitek-protocol: 0x5B/0x5A, 0..32767 norm, TouchValid+uniqueIDs, Report1+2, debouncer, MT6789 pins/timing/EINT9/buttons+pwrap\n");
     return 0;
 }

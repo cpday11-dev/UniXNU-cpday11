@@ -45,6 +45,12 @@ archives = [
   "build-libpthread-kernel.py",
 ]
 
+[kernel.prelink]
+# Prelink real 21H461 IONetworkingFamily (IONetworkStack + IONetworkStackUserClient)
+# so configd InterfaceNamer quiesces immediately instead of stalling 300 s and
+# blocking Preferences.app (Settings) on a white launch screen.
+extra_roots = ["com.apple.iokit.IONetworkingFamily"]
+
 [device_tree]
 source = "device:dts/cpday11.dts"
 include_dirs = ["soc:dts"]
@@ -67,6 +73,16 @@ kernel_args = [
   "smp=0",
   "armcpu-self-ipi=1",
   "sheng-data-persist=0",
+]
+# Format-2 merges replace list keys, so keep the 4 baseline 21H461 OS profile
+# fixups plus the CPU-GOP (no-GPU) CoreUI sharedCIContext fixup (prevents
+# CI::GLContext::init SIGSEGV when rasterizing SF Symbols in Settings/iconservicesagent).
+text_fixups = [
+  "dyld_shared_cache_arm64.15,421e8bc,28ad1bb0008544f9,c0035fd6008544f9",
+  "dyld_shared_cache_arm64.13,1b05bec,44008052,24008052",
+  "dyld_shared_cache_arm64.13,1b05b08,44008052,24008052",
+  "BTAudioHALPlugin,38bec,ffc300d1f44f01a9,000080d2c0035fd6",
+  "dyld_shared_cache_arm64.11,34f3b84,979701944914d794,e0031faa4914d794",
 ]
 
 [payload.adt]
@@ -97,7 +113,7 @@ unique_chip_id = "required"
 reg = "000009480000000000000e0000000000"
 
 [adt.defaults.u32]
-"kern.maxvnodes" = 32768
+"kern.maxvnodes" = 66560
 "sleep-disabled" = 1
 # Declare virtual-platform PMGR bypass until a board PMGR stub is integrated.
 "vmm-present" = 1
@@ -108,6 +124,11 @@ reg = "000009480000000000000e0000000000"
 # OS/SpringBoard binary patches (docs/guide/mobilegestalt.md).
 [adt.product.u32]
 "thin-bezel" = 1
+
+[adt.product.string]
+# CPU-GOP SDR display has no wide-gamut P3 pipeline; advertising sRGB avoids
+# CoreUI / QuartzCore P3/FP16 fallback churn on 21H461.
+"artwork-display-gamut" = "sRGB"
 
 [adt.buttons.string]
 "compatible" = "buttons"

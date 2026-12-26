@@ -177,8 +177,33 @@ def main():
     late_text_off, late_text_sz = late_secs[('__TEXT', '__text')]
     if raw_obj[raw_text_off:raw_text_off + raw_text_sz] != late_obj[late_text_off:late_text_off + late_text_sz]:
         raise ValueError('__TEXT,__text changed during deferred metaclass objcopy')
+    # Generate a separate hidden weak-fallback object for shared NativeMtkPwrap
+    # hooks so standalone links (without libNativeMtkPwrap.a) still resolve cleanly
+    # under static ld64, while strong definitions in libNativeMtkPwrap.a override it.
+    weak_src = out / (COMPONENT + '-weak-defaults.c')
+    weak_obj = out / (COMPONENT + '-weak-defaults.o')
+    weak_src.write_text(
+        '/* Auto-generated hidden weak fallbacks for optional NativeMtkPwrap on CPDAY11. */\n'
+        '#include <stdbool.h>\n'
+        '#include <stdint.h>\n'
+        '__attribute__((weak, visibility("hidden"))) bool mtk_pwrap_available(void) { return false; }\n'
+        '__attribute__((weak, visibility("hidden"))) bool mtk_pwrap_read16(uint16_t reg, uint16_t *out_val) {\n'
+        '    (void)reg;\n'
+        '    (void)out_val;\n'
+        '    return false;\n'
+        '}\n'
+    )
+    subprocess.run([
+        command[0], '-target', 'arm64-apple-ios17.0', '-mkernel', '-ffreestanding',
+        '-fno-builtin', '-O2', '-Wall', '-Wextra', '-Werror',
+        '-c', str(weak_src), '-o', str(weak_obj),
+    ], check=True)
+    weak_bytes = weak_obj.read_bytes()
+    verify_object(weak_bytes)
+    if ('__DATA', '__mod_init_func') in macho_sections(weak_bytes):
+        raise ValueError('weak defaults object must not contain __DATA,__mod_init_func')
     archive = out / ('lib' + COMPONENT + '.a')
-    ar_cmd = args.ar.split() + ['rcs', str(archive), str(late_destination), str(init_destination)]
+    ar_cmd = args.ar.split() + ['rcs', str(archive), str(late_destination), str(init_destination), str(weak_obj)]
     subprocess.run(ar_cmd, check=True)
     report = {
         'source': str(source),

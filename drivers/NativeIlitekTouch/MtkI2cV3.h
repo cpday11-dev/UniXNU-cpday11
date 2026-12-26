@@ -359,6 +359,9 @@ struct Controller {
 
     void (*delayUs)(uint32_t us) = nullptr;
     uint64_t (*nowUs)() = nullptr;
+    // Optional thread-safe PMIC wrapper reader (e.g. NativeMtkPwrap mtk_pwrap_read16).
+    // When installed, sampleButtons() uses this hook exclusively and never touches raw pwrap MMIO.
+    bool (*readPmic16)(uint16_t reg, uint16_t *outVal) = nullptr;
 
     // Configure GPIO130/131 (SCL0/SDA0), GPIO9 (Touch IRQ), GPIO152 (Touch RST
     // held HIGH without low pulse), and GPIO43 (Action Key) since LK leaves I2C0
@@ -743,7 +746,10 @@ struct Controller {
             }
         }
         uint16_t top = 0xFFFFu;
-        if (readPmicReg16(kMt6358TopStatus, &top)) {
+        const bool pmicOk = readPmic16
+            ? readPmic16(kMt6358TopStatus, &top)
+            : readPmicReg16(kMt6358TopStatus, &top);
+        if (pmicOk) {
             valid |= (kBtnPowerBit | kBtnVolDownBit);
             if ((top & kMt6358PowerBit) == 0u) {
                 pressed |= kBtnPowerBit;

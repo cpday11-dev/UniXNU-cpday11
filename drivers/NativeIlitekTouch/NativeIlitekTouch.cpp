@@ -27,7 +27,7 @@
 //
 // Boot arguments:
 //   ilitek-touch=0       Disable driver completely (default: 1)
-//   ilitek-poll-ms=N     Workloop poll period in ms, 4..50 (default: 8 -> 125 Hz)
+//   ilitek-poll-ms=N     Workloop poll period in ms, 4..50 (default: 12 -> ~83 Hz)
 //   ilitek-eint-latch=1  Gate I2C reads on EINT9 falling-edge latch (default: 0 = unconditional poll)
 //   ilitek-edge=0        Disable FromEdgeTip (0x800) slot-198 wrapper (default: 1)
 //   ilitek-query-info=0  Skip non-destructive TP_INFO / PANEL_INFO queries (default: 1)
@@ -57,6 +57,8 @@
 #include "MtkI2cV3.h"
 
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
+extern "C" bool mtk_pwrap_available(void) __attribute__((weak_import));
+extern "C" bool mtk_pwrap_read16(uint16_t reg, uint16_t *out_val) __attribute__((weak_import));
 
 // Diagnostic stage & counters (observable from boot logs or debugger).
 //   0 not started          3 pins + clocks + EINT9 + I2C0 initialized
@@ -73,12 +75,22 @@ extern "C" volatile uint32_t native_ilitek_edge_stats[4] = {0, 0, 0, 0};
 
 namespace {
 
-static constexpr uint32_t kDefaultPollMs = 8u;       // ~125 Hz
+static constexpr uint32_t kDefaultPollMs = 12u;      // ~83 Hz (smooth on 60 Hz panel, lower I2C CPU load)
 static constexpr uint32_t kMinPollMs = 4u;
 static constexpr uint32_t kMaxPollMs = 50u;
 static constexpr uint32_t kI2cTimeoutUs = 10000u;    // 10 ms bounded wait
 static constexpr uint32_t kErrorReleaseThreshold = 8u;
 static constexpr uint32_t kDmaBounceBytes = 4096u;
+
+static bool ilitekSharedPwrapRead16(uint16_t reg, uint16_t *outVal) {
+    if (!&mtk_pwrap_read16) {
+        return false;
+    }
+    if (&mtk_pwrap_available && !mtk_pwrap_available()) {
+        return false;
+    }
+    return mtk_pwrap_read16(reg, outVal);
+}
 
 static void ilitekDelayUs(uint32_t us) {
     IODelay(us);
@@ -469,7 +481,9 @@ bool NativeIlitekTouch::mapHardware() {
     eintMap = mapMmioWindow(mtk_i2c_v3::kEintPhysBase, mtk_i2c_v3::kEintPhysSize);
     apmixedMap = mapMmioWindow(mtk_i2c_v3::kApmixedPhysBase, mtk_i2c_v3::kApmixedPhysSize);
     keypadMap = mapMmioWindow(mtk_i2c_v3::kKeypadPhysBase, mtk_i2c_v3::kKeypadPhysSize);
-    pwrapMap = mapMmioWindow(mtk_i2c_v3::kPwrapPhysBase, mtk_i2c_v3::kPwrapPhysSize);
+    // PMIC TOPSTATUS button reads route exclusively through shared NativeMtkPwrap
+    // (mtk_pwrap_read16) so we never race NativeMtkRtc/NativeMtkBattery on SWINF2.
+    pwrapMap = nullptr;
 
     if (!i2cMap || !dmaMap || !impWrapMap || !infraAoMap) {
         return false;
@@ -540,7 +554,8 @@ bool NativeIlitekTouch::mapHardware() {
     bus.eint = eintMap ? reinterpret_cast<volatile uint8_t *>(eintMap->getVirtualAddress()) : nullptr;
     bus.apmixed = apmixedMap ? reinterpret_cast<volatile uint8_t *>(apmixedMap->getVirtualAddress()) : nullptr;
     bus.keypad = keypadMap ? reinterpret_cast<volatile uint8_t *>(keypadMap->getVirtualAddress()) : nullptr;
-    bus.pwrap = pwrapMap ? reinterpret_cast<volatile uint8_t *>(pwrapMap->getVirtualAddress()) : nullptr;
+    bus.pwrap = nullptr;
+    bus.readPmic16 = ilitekSharedPwrapRead16;
     bus.delayUs = ilitekDelayUs;
     bus.nowUs = ilitekNowUs;
     return true;
@@ -686,7 +701,7 @@ void NativeIlitekTouch::queryPanelInfo() {
     const uint32_t clk10 = bus.topckgen ? mtk_i2c_v3::read32(bus.topckgen, mtk_i2c_v3::kTopClkCfg10) : 0u;
     const uint32_t m16 = bus.pio ? mtk_i2c_v3::read32(bus.pio, mtk_i2c_v3::kPioMode16) : 0u;
     const uint32_t d4 = bus.pio ? mtk_i2c_v3::read32(bus.pio, mtk_i2c_v3::kPioDout4) : 0u;
-    const uint32_t pwrapDone = bus.pwrap ? mtk_i2c_v3::read32(bus.pwrap, mtk_i2c_v3::kPwrapInitDone2) : 0u;
+    const uint32_t pwrapDone = (&mtk_pwrap_available != nullptr && mtk_pwrap_available()) ? 1u : 0u;
     IOLog("NativeIlitekTouch: panel=%ux%u raw=[%u..%u]x[%u..%u] max_tp=%u trans_xy=%u "
           "tp_rc=%d panel_rc=%d intr=0x%x clk10=0x%x mode16=0x%x rst152=%u dma_pa=0x%llx pwrap=%u\n",
           panelCfg.displayWidth, panelCfg.displayHeight,
@@ -789,12 +804,19 @@ void NativeIlitekTouch::pollTouch() {
         eint9HitCount++;
     }
 
-    // If I2C has never succeeded and has failed 16+ times in a row (e.g. QEMU
-    // virt without MT6789 I2C0), back off to ~2 Hz so the workloop is never
-    // hogged by repeated 10 ms timeouts.
-    if (tracker.consecutiveErrors >= 16u && i2cOkCount == 0u &&
-        (pollTickCount & 63u) != 0u) {
-        return;
+    // Bounded error backoff so repeated 10 ms I2C timeouts can never hog the
+    // workloop or starve backboardd:
+    //   - Before any I2C transfer has ever succeeded (e.g. QEMU virt): ~1/64 rate.
+    //   - After touch has previously worked (transient real-silicon bus/slave fault):
+    //     ~1/8 rate unless an EINT9 falling edge just latched (instant wake on touch).
+    if (tracker.consecutiveErrors >= 16u) {
+        if (i2cOkCount == 0u) {
+            if ((pollTickCount & 63u) != 0u) {
+                return;
+            }
+        } else if (!latched && (pollTickCount & 7u) != 0u) {
+            return;
+        }
     }
 
     // When opt-in EINT9 latch gating is enabled (ilitek-eint-latch=1), read I2C

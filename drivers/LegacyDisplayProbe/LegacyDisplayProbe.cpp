@@ -39,6 +39,8 @@ extern kern_return_t OSKextLoadKextWithIdentifier(const char *identifier);
 extern OSReturn OSKextRegisterBoardClasses(const char *kmodName, void (*initFn)(void));
 extern void vc_progress_set(boolean_t enable, uint32_t vc_delay);
 extern void native_keystore_probe(void) __attribute__((weak_import));
+extern void native_mtk_backlight_late_probe(void) __attribute__((weak_import));
+extern void native_mtk_battery_late_probe(void) __attribute__((weak_import));
 extern int boot_progress_prepare_scanout(void) __attribute__((weak_import));
 extern void boot_progress_cancel_scanout(void) __attribute__((weak_import));
 extern void boot_progress_stage(const char *) __attribute__((weak_import));
@@ -717,6 +719,15 @@ void native_legacy_display_late_probe(void) {
     // keybagd/securityd work in both headless Stage 6 and GUI Stage 7 boots.
     if (&native_keystore_probe) {
         native_keystore_probe();
+    }
+    // Start Tier-1 board drivers (disp_pwm0 Backlight + AppleARMBacklight for
+    // CoreBrightness/libEDR, and MT6358 AUXADC/FGADC Battery) before display->start()
+    // so backlight hooks are live immediately and both run in GUI & debug boots.
+    if (&native_mtk_backlight_late_probe) {
+        native_mtk_backlight_late_probe();
+    }
+    if (&native_mtk_battery_late_probe) {
+        native_mtk_battery_late_probe();
     }
     IOService *display = gPendingLegacyDisplay;
     if (!display) {

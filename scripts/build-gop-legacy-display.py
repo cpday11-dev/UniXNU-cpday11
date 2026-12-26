@@ -59,12 +59,17 @@ WEAK_DEFAULT_OVERRIDES = {
         '__attribute__((weak, visibility("hidden"))) int boot_progress_prepare_scanout(void) { return 1; }'
     ),
     '_qcom_dsi_backlight_set_level': (
+        'extern int sheng_backlight_set_level(int v);\n'
         '__attribute__((weak, visibility("hidden"))) int qcom_dsi_backlight_set_level(int v) '
-        '{ (void)v; return (int)0xe00002c7U; }'
+        '{ return sheng_backlight_set_level(v); }'
     ),
     '_sheng_backlight_set_level': (
         '__attribute__((weak, visibility("hidden"))) int sheng_backlight_set_level(int v) '
         '{ (void)v; return (int)0xe00002c7U; }'
+    ),
+    '_sheng_display_standby_notify': (
+        '__attribute__((weak, visibility("hidden"))) void sheng_display_standby_notify(unsigned char off) '
+        '{ (void)off; }'
     ),
     '_qcom_dsi_backlight_set_nits': (
         '__attribute__((weak, visibility("hidden"))) int qcom_dsi_backlight_set_nits(int v) '
@@ -75,6 +80,12 @@ WEAK_DEFAULT_OVERRIDES = {
     ),
     '_native_keystore_probe': (
         '__attribute__((weak, visibility("hidden"))) void native_keystore_probe(void) {}'
+    ),
+    '_native_mtk_backlight_late_probe': (
+        '__attribute__((weak, visibility("hidden"))) void native_mtk_backlight_late_probe(void) {}'
+    ),
+    '_native_mtk_battery_late_probe': (
+        '__attribute__((weak, visibility("hidden"))) void native_mtk_battery_late_probe(void) {}'
     ),
 }
 
@@ -275,7 +286,7 @@ struct OriginalLegacySwapRequest;
 struct OriginalLegacyStateRequest { uint32_t skipRequested, requested, skipPowered, powered; uint8_t changed; uint8_t pad[11]; };
 static constexpr unsigned kLegacyVsyncClients = 5592;
 static constexpr unsigned kRequestRect0 = 17, kRequestRect1 = 81, kRequestMasks = 792, kRequestOptions = 804, kRequestDims = 816, kRequestSurfaces = 2624;
-#define NATIVE_LEGACY_LEAVES(LEAF) LEAF(211) LEAF(245) LEAF(246) LEAF(306) LEAF(307) LEAF(338) LEAF(345)
+#define NATIVE_LEGACY_LEAVES(LEAF) LEAF(211) LEAF(245) LEAF(246) LEAF(306) LEAF(307) LEAF(338)
 class IOMobileFramebufferLegacy : public IOService {
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
  unsigned char originalPrivate[0x18a0 - sizeof(IOService)];
@@ -353,6 +364,8 @@ public:
             header += ' virtual bool getRefreshAttributes(uint64_t *, bool);\n'
         elif i == 337:
             header += ' virtual IOReturn collectCompletionReports(uint32_t, void *, uint32_t *, uint32_t) = 0;\n'
+        elif i == 345:
+            header += ' virtual bool cancelSwapsAfterTimeout() = 0;\n'
         elif i == 354:
             header += ' virtual int applyStateRequest(OriginalLegacyStateRequest *, bool);\n'
         elif i in pure:
@@ -497,6 +510,7 @@ def main():
     record = json.loads(recipe.read_text().strip().rstrip(','))
     obj = out / 'NativeLegacyDisplay.o'
     display_cmd = compile_command(record, gop_source, obj, tree, [out, gop_dir])
+    display_cmd.append('-DNATIVE_LEGACY_CANCEL_SWAPS=1')
     (out / 'display-compile-command.json').write_text(json.dumps(display_cmd, indent=2) + '\n')
     res = subprocess.run(display_cmd, cwd=record['directory'], text=True,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -544,6 +558,8 @@ def main():
                     f'inherited base slot {i} mismatch: {name} -> {names.get(name)} vs {expected:#x}')
             native.append(i)
     require(owned == expected_owned, f'owned vtable slot mismatch: {owned} != {expected_owned}')
+    require(compiled[345] == '__ZN19NativeLegacyDisplay23cancelSwapsAfterTimeoutEv',
+            f'slot 345 must bind cancelSwapsAfterTimeout, got {compiled[345]}')
 
     undefined_legacy = {n for n, t, _, _, _ in symbols if (t & 0x0E) == 0 and 'IOMobileFramebufferLegacy' in n}
     require(undefined_legacy == set(bindings),

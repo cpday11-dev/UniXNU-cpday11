@@ -751,8 +751,9 @@ volatile uint64_t gUtpGateSince = 0;        /* mach_absolute_time at acquire */
 volatile uint32_t gLogWritePending = 0;     /* writer wants the gate now */
 [[maybe_unused]] char gLogNote[96] = {0};
 
-/* Read insurance: every media chunk is re-read and compared; a block that
- * disagrees gets a third read and majority vote.  mtkufs-read-verify=0 disables. */
+/* Read insurance: optional double-read + majority vote per chunk.
+ * Defaults to 0 (AHIT=0 already prevents hibernate-exit bitflips and avoids
+ * halving polled UFS throughput under gUtpGate); pass mtkufs-read-verify=1 to enable. */
 static uint8_t gVerifyExpect[4096];
 static uint8_t gVerifyChunk[128 * 1024];
 static uint64_t gVerifyChecked = 0;
@@ -763,9 +764,9 @@ static bool readVerifyEnabled()
 {
   static int cached = -1;
   if (cached < 0) {
-    uint32_t value = 1;
+    uint32_t value = 0;
     if (!PE_parse_boot_argn("mtkufs-read-verify", &value, sizeof(value)) || value > 1) {
-      value = 1;
+      value = 0;
     }
     cached = static_cast<int>(value);
   }
@@ -2301,7 +2302,7 @@ bool NativeMtkUfs::readDeviceBlocksRecovering(uint64_t lba, uint32_t blocks, voi
 // Never invoke resetDeviceAndHost(), WRITE_ATTR or WRITE(10) from this path.
 bool NativeMtkUfs::recoverReadTransport()
 {
-  if (secondaryWindow || !readRecoveryEnabled || readRecoveryAttempts >= 2 ||
+  if (secondaryWindow || !readRecoveryEnabled || readRecoveryAttempts >= 4 ||
       !lastReadTransportFailure || !deviceCapacityBlocks) return false;
   ++readRecoveryAttempts;
   utpReady = false;
@@ -2716,7 +2717,7 @@ IOReturn NativeMtkUfs::readSectors(uint64_t sector, uint32_t count, void *out)
     if (gUtpGate) {
       utpGateLockTracked();
     }
-    const bool ok = io->readDeviceBlocksLocked(lba, take, dataBytesPtr);
+    const bool ok = io->readDeviceBlocksRecovering(lba, take, dataBytesPtr);
     if (ok) {
       memcpy(destination, dataBytesPtr + inBlock, copyBytes);
     }
@@ -3542,6 +3543,13 @@ extern "C" int native_ufs_store_write(uint64_t rel, uint32_t blocks, const void 
   return 1;
 }
 
+// Strong write-back store hook for NativeRamBlock (WRITE(10) without FUA,
+// paired with native_ufs_store_sync() -> SYNCHRONIZE CACHE(10) on flush).
+extern "C" int native_ufs_store_write_cached(uint64_t rel, uint32_t blocks, const void *src)
+{
+  return native_ufs_store_write(rel, blocks, src);
+}
+
 extern "C" int native_ufs_store_sync(void)
 {
   if (dataStoreMode() != 2 || !gWindowPolicy.allowWrite || !gStoreBlocks || !gBlockMedia) {
@@ -3799,9 +3807,9 @@ bool NativeMtkUfs::start(IOService *provider)
   }
   ufsProvider = provider;
   loadWindowPolicyFromBootArgs();
-  unsigned recoverReads = 0;
+  unsigned recoverReads = 1;
   PE_parse_boot_argn("mtkufs-read-recover", &recoverReads, sizeof(recoverReads));
-  readRecoveryEnabled = recoverReads == 1;
+  readRecoveryEnabled = recoverReads != 0;
   if (!IOService::start(provider)) {
     return false;
   }
@@ -3987,9 +3995,9 @@ IOReturn NativeMtkUfs::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block
     if (useGate) {
       utpGateLockTracked();
     }
-    bool chunkOk = io->readDeviceBlocksLocked(lba, physBlocks, dataBytesPtr);
+    bool chunkOk = io->readDeviceBlocksRecovering(lba, physBlocks, dataBytesPtr);
     if (chunkOk && readVerifyEnabled()) {
-      if (io->readDeviceBlocksLocked(lba, physBlocks, gVerifyChunk)) {
+      if (io->readDeviceBlocksRecovering(lba, physBlocks, gVerifyChunk)) {
         gVerifyChecked++;
         if (memcmp(dataBytesPtr, gVerifyChunk, physBytes) != 0) {
           for (uint32_t b = 0; b < physBlocks; ++b) {
@@ -4000,7 +4008,7 @@ IOReturn NativeMtkUfs::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block
             }
             gVerifyMismatch++;
             /* Majority vote: the third read decides which copy to serve. */
-            if (!io->readDeviceBlocksLocked(lba + b, 1, gVerifyExpect)) {
+            if (!io->readDeviceBlocksRecovering(lba + b, 1, gVerifyExpect)) {
               kprintf("NativeMtkUfs: VERIFY MISMATCH lba=%llu block=%u (tiebreak read failed, keeping first)\n",
                       static_cast<unsigned long long>(lba + b), b);
               continue;
