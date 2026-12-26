@@ -87,6 +87,12 @@ WEAK_DEFAULT_OVERRIDES = {
     '_native_mtk_battery_late_probe': (
         '__attribute__((weak, visibility("hidden"))) void native_mtk_battery_late_probe(void) {}'
     ),
+    '_native_mtk_sensors_late_probe': (
+        '__attribute__((weak, visibility("hidden"))) void native_mtk_sensors_late_probe(void) {}'
+    ),
+    '_native_mtk_audio_late_probe': (
+        '__attribute__((weak, visibility("hidden"))) void native_mtk_audio_late_probe(void) {}'
+    ),
 }
 
 DATA_WEAK_SYMS = {'_native_ufs_dpu_state'}

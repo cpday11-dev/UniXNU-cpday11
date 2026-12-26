@@ -41,6 +41,8 @@ extern void vc_progress_set(boolean_t enable, uint32_t vc_delay);
 extern void native_keystore_probe(void) __attribute__((weak_import));
 extern void native_mtk_backlight_late_probe(void) __attribute__((weak_import));
 extern void native_mtk_battery_late_probe(void) __attribute__((weak_import));
+extern void native_mtk_sensors_late_probe(void) __attribute__((weak_import));
+extern void native_mtk_audio_late_probe(void) __attribute__((weak_import));
 extern int boot_progress_prepare_scanout(void) __attribute__((weak_import));
 extern void boot_progress_cancel_scanout(void) __attribute__((weak_import));
 extern void boot_progress_stage(const char *) __attribute__((weak_import));
@@ -728,6 +730,14 @@ void native_legacy_display_late_probe(void) {
     }
     if (&native_mtk_battery_late_probe) {
         native_mtk_battery_late_probe();
+    }
+    // Start Tier-2 board drivers (MT6789 SCP RV55 Sensorhub + AFE/MT6358 Audio)
+    // asynchronously after IOKitBSDInit() in both GUI & debug boots.
+    if (&native_mtk_sensors_late_probe) {
+        native_mtk_sensors_late_probe();
+    }
+    if (&native_mtk_audio_late_probe) {
+        native_mtk_audio_late_probe();
     }
     IOService *display = gPendingLegacyDisplay;
     if (!display) {

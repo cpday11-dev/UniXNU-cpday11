@@ -347,9 +347,26 @@ class NativeMtkBacklight : public IOService {
             lmid->release();
         }
 
-        OSDictionary *cal = OSDictionary::withCapacity(6u);
+        // iOS 16 / iPadOS 17 (21H461) CoreBrightness unconditionally passes every
+        // calibration key into CFNumberGetValue() once a service conforms to
+        // AppleARMBacklight (ruan rbu169p: omitting the current keys causes
+        // backboardd SIGSEGV crash-loop right after IOMFB s_map_display_type!).
+        // Publish all 10 keys matching stock 21H461 AppleARMBacklight::exportCalibration().
+        OSDictionary *cal = OSDictionary::withCapacity(10u);
         if (cal == nullptr) {
             return;
+        }
+        static const char *const kZeroKeys[4] = {
+            "current-for-max-backlight",
+            "current-for-mid-backlight",
+            "hardware-max-current-limit",
+            "milliAmps2NitsScaleFactor",
+        };
+        for (const char *key : kZeroKeys) {
+            if (OSNumber *zero = OSNumber::withNumber(0ULL, 32u)) {
+                cal->setObject(key, zero);
+                zero->release();
+            }
         }
         const struct {
             const char *key;
