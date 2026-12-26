@@ -3,6 +3,16 @@ name: macOS 26 Data Seed & Fixture Builder (CPDAY11)
 on:
   workflow_dispatch:
     inputs:
+      runner:
+        description: GitHub-hosted macOS runner label (macos-26 default; macos-15 / Intel fallbacks if arm64 queue is busy)
+        type: choice
+        required: true
+        default: macos-26
+        options:
+          - macos-26
+          - macos-15
+          - macos-15-intel
+          - macos-26-intel
       unixnu_ref:
         description: UniXNU/UniXNU commit SHA or branch to check out
         required: true
@@ -40,7 +50,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: cpday11-macos26-seed-${{ github.ref }}
+  group: cpday11-seed-${{ inputs.runner }}-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -54,7 +64,7 @@ defaults:
 
 jobs:
   build-seed:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 90
     steps:
       - name: Check out UniXNU-cpday11
