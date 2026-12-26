@@ -52,6 +52,23 @@ extern "C" {
 #define MTK_SCP_SHARE_PHYS          0x8F000000ULL
 #define MTK_SCP_SHARE_SIZE          0x006B0000ULL
 
+/* SCP RV55 core0 L1 SRAM circular boot/printf log window (0x10500000 + 0x75000,
+ * MPU region 6 uncached; log text lives at +0x0008..+0x0BFF = 3064 B). */
+#define MTK_SCP_SRAM_LOG_PHYS       0x10575000ULL
+#define MTK_SCP_SRAM_LOG_SIZE       0x00001000ULL
+#define MTK_SCP_SRAM_LOG_BUF_OFF    0x0008u
+#define MTK_SCP_SRAM_LOG_BUF_LEN    0x0BF8u
+
+/* MT6358/MT6366 PMIC sensor LDO registers (include/linux/mfd/mt6358/registers.h) */
+#define MTK_PMIC_REG_SWCID          0x000Au
+#define MTK_PMIC_REG_VIO28_CON0     0x1AD8u
+#define MTK_PMIC_REG_VIO18_CON0     0x1AECu
+#define MTK_PMIC_REG_VLDO28_CON0    0x1D32u
+#define MTK_PMIC_REG_VLDO28_ANA     0x1E3Cu
+#define MTK_PMIC_LDO_EN_BIT         0x0001u
+#define MTK_PMIC_VLDO28_VOSEL_MASK  0x0300u
+#define MTK_PMIC_VLDO28_VOSEL_2V8   0x0100u
+
 /* EL3 BL31 SiP SMC function IDs (ARM_SMCCC_FAST_CALL | SMC_64 | SIP) */
 #define MTK_SIP_SCP_DVFS_CONTROL        0xC2000232ULL
 #define MTK_SCP_DVFS_RESOURCE_REQ       1ULL
@@ -77,11 +94,22 @@ extern "C" {
 #define MTK_TOP_CLK_SCP_PDN_BIT     (1u << 23)
 #define MTK_TOP_CLK_SCP_UPD_BIT     (1u << 2)
 
-/* Pinmux for SCP_SCL0/SDA0 (GPIO132/133, func 2) & SCP_SCL2/SDA2 (GPIO148/149, func 2) */
+/* Pinmux & GPIO2 (stk833x EINT2) + SCP_SCL0/SDA0 (GPIO132/133, func 2) & SCP_SCL2/SDA2 (GPIO148/149, func 2) */
+#define MTK_PIO_DIR0_CLR            0x0008u
+#define MTK_PIO_DIR4                0x0040u
+#define MTK_PIO_DIR4_CLR            0x0048u
+#define MTK_PIO_DIN0                0x0200u
+#define MTK_PIO_DIN4                0x0240u
+#define MTK_PIO_MODE0_CLR           0x0308u
+#define MTK_PIO_MODE16              0x0400u
 #define MTK_PIO_MODE16_SET          0x0404u
 #define MTK_PIO_MODE16_CLR          0x0408u
 #define MTK_PIO_MODE18_SET          0x0424u
 #define MTK_PIO_MODE18_CLR          0x0428u
+#define MTK_PIO_GPIO2_BIT           (1u << 2)
+#define MTK_PIO_GPIO2_MODE_MASK     (0xFu << 8)
+#define MTK_PIO_GPIO132_133_BITS    ((1u << 4) | (1u << 5))
+#define MTK_PIO_GPIO148_149_BITS    ((1u << 20) | (1u << 21))
 #define MTK_PIO_SCP_I2C_MASK        0x00FF0000u /* pins +4,+5 in MODE16 (132/133) & MODE18 (148/149) */
 #define MTK_PIO_SCP_I2C_FUNC2       0x00220000u /* func 2 on both pins */
 
@@ -97,12 +125,13 @@ extern "C" {
 #define MTK_IOCFG_BL_SMT_OFF        0x00D0u
 #define MTK_IOCFG_BL_SMT_132_133    ((1u << 7) | (1u << 8))
 
-/* iocfg_rt (base 6, 0x11EA0000) fields for GPIO148/149 (pinctrl-mt6789.c) */
+/* iocfg_rt (base 6, 0x11EA0000) fields for GPIO148/149 & GPIO2 (stk833x EINT2) (pinctrl-mt6789.c) */
 #define MTK_IOCFG_RT_IES_OFF        0x0070u
 #define MTK_IOCFG_RT_PD_OFF         0x0090u
 #define MTK_IOCFG_RT_PU_OFF         0x00C0u
 #define MTK_IOCFG_RT_SMT_OFF        0x0140u
 #define MTK_IOCFG_RT_148_149_BITS   ((1u << 6) | (1u << 10))
+#define MTK_IOCFG_RT_GPIO2_BIT      (1u << 25)
 #define MTK_IOCFG_RT_RSEL_OFF       0x0130u
 #define MTK_IOCFG_RT_RSEL_MASK      ((7u << 9) | (7u << 21))
 #define MTK_IOCFG_RT_RSEL_011       ((3u << 9) | (3u << 21))
@@ -771,25 +800,26 @@ static inline uint32_t mtk_hid_pack_als_report(uint8_t out[5], uint32_t lux) {
     return 5u;
 }
 
-/* Pack 10-byte Orientation HID report: {ReportID=1, bits, timestamp_us_le64}. */
+/* Pack 10-byte Orientation HID report: {ReportID=1, bits, mach_absolute_time_ticks_le64}.
+ * iPadOS 17 locationd/CoreMotion expects raw mach_absolute_time() ticks (13 MHz on CPDAY11). */
 static inline uint32_t mtk_hid_pack_orient_report(uint8_t out[10], uint8_t bits,
-                                                  uint64_t timestamp_us) {
+                                                  uint64_t timestamp_ticks) {
     out[0] = 1u;
     out[1] = bits;
     for (unsigned b = 0u; b < 8u; ++b) {
-        out[2u + b] = (uint8_t)((timestamp_us >> (8u * b)) & 0xFFu);
+        out[2u + b] = (uint8_t)((timestamp_ticks >> (8u * b)) & 0xFFu);
     }
     return 10u;
 }
 
-/* Pack 10-byte AppleSPULib selector-6 orientation reply: {cmd_byte, state, ts_us_le64}. */
+/* Pack 10-byte AppleSPULib selector-6 orientation reply: {cmd_byte, state, mach_abs_ticks_le64}. */
 static inline uint32_t mtk_hid_pack_spu_orient_reply(uint8_t out[10], uint8_t cmd_byte,
-                                                     int state, uint64_t timestamp_us) {
+                                                     int state, uint64_t timestamp_ticks) {
     if (state < 0 || state >= MTK_ORIENT_STATES) return 0u;
     out[0] = cmd_byte;
     out[1] = (uint8_t)state;
     for (unsigned b = 0u; b < 8u; ++b) {
-        out[2u + b] = (uint8_t)((timestamp_us >> (8u * b)) & 0xFFu);
+        out[2u + b] = (uint8_t)((timestamp_ticks >> (8u * b)) & 0xFFu);
     }
     return 10u;
 }
@@ -834,23 +864,31 @@ static inline void mtk_scp_configure_pins_and_clock(MtkScpTransport *t) {
         mtk_scp_write32(t->topckgen, MTK_TOP_CLK_CFG_0_CLR, MTK_TOP_CLK_SCP_PDN_BIT);
         mtk_scp_write32(t->topckgen, MTK_TOP_CLK_CFG_UPDATE0, MTK_TOP_CLK_SCP_UPD_BIT);
     }
-    /* Pinmux GPIO132/133 -> SCP_SCL0/SDA0 (func 2) and GPIO148/149 -> SCP_SCL2/SDA2 (func 2). */
+    /* Pinmux GPIO132/133 -> SCP_SCL0/SDA0 (func 2), GPIO148/149 -> SCP_SCL2/SDA2 (func 2),
+     * and GPIO2 -> GPIO input (stk833x EINT2 level-HIGH FIFO/DRI IRQ). */
     if (t->pio) {
+        mtk_scp_write32(t->pio, MTK_PIO_DIR4_CLR,
+                        MTK_PIO_GPIO132_133_BITS | MTK_PIO_GPIO148_149_BITS);
         mtk_scp_write32(t->pio, MTK_PIO_MODE16_CLR, MTK_PIO_SCP_I2C_MASK);
         mtk_scp_write32(t->pio, MTK_PIO_MODE16_SET, MTK_PIO_SCP_I2C_FUNC2);
         mtk_scp_write32(t->pio, MTK_PIO_MODE18_CLR, MTK_PIO_SCP_I2C_MASK);
         mtk_scp_write32(t->pio, MTK_PIO_MODE18_SET, MTK_PIO_SCP_I2C_FUNC2);
+        mtk_scp_write32(t->pio, MTK_PIO_MODE0_CLR, MTK_PIO_GPIO2_MODE_MASK);
+        mtk_scp_write32(t->pio, MTK_PIO_DIR0_CLR, MTK_PIO_GPIO2_BIT);
     }
     if (t->iocfg_bl) {
+        /* Match Linux cpday11.dts:1508 & stock_dtbo.dts (MODE=2, IES=1, PU=1, PD=0, RSEL=011, SMT=0). */
         mtk_scp_rmw32(t->iocfg_bl, MTK_IOCFG_BL_IES_OFF, 0u, MTK_IOCFG_BL_IES_132_133);
-        mtk_scp_rmw32(t->iocfg_bl, MTK_IOCFG_BL_SMT_OFF, 0u, MTK_IOCFG_BL_SMT_132_133);
+        mtk_scp_rmw32(t->iocfg_bl, MTK_IOCFG_BL_SMT_OFF, MTK_IOCFG_BL_SMT_132_133, 0u);
         mtk_scp_rmw32(t->iocfg_bl, MTK_IOCFG_BL_PD_OFF, MTK_IOCFG_BL_PUPD_132_133, 0u);
         mtk_scp_rmw32(t->iocfg_bl, MTK_IOCFG_BL_PU_OFF, 0u, MTK_IOCFG_BL_PUPD_132_133);
         mtk_scp_rmw32(t->iocfg_bl, MTK_IOCFG_BL_RSEL_OFF, MTK_IOCFG_BL_RSEL_MASK, MTK_IOCFG_BL_RSEL_011);
     }
     if (t->iocfg_rt) {
-        mtk_scp_rmw32(t->iocfg_rt, MTK_IOCFG_RT_IES_OFF, 0u, MTK_IOCFG_RT_148_149_BITS);
-        mtk_scp_rmw32(t->iocfg_rt, MTK_IOCFG_RT_SMT_OFF, 0u, MTK_IOCFG_RT_148_149_BITS);
+        mtk_scp_rmw32(t->iocfg_rt, MTK_IOCFG_RT_IES_OFF, 0u,
+                      MTK_IOCFG_RT_148_149_BITS | MTK_IOCFG_RT_GPIO2_BIT);
+        mtk_scp_rmw32(t->iocfg_rt, MTK_IOCFG_RT_SMT_OFF, 0u,
+                      MTK_IOCFG_RT_148_149_BITS | MTK_IOCFG_RT_GPIO2_BIT);
         mtk_scp_rmw32(t->iocfg_rt, MTK_IOCFG_RT_PD_OFF, MTK_IOCFG_RT_148_149_BITS, 0u);
         mtk_scp_rmw32(t->iocfg_rt, MTK_IOCFG_RT_PU_OFF, 0u, MTK_IOCFG_RT_148_149_BITS);
         mtk_scp_rmw32(t->iocfg_rt, MTK_IOCFG_RT_RSEL_OFF, MTK_IOCFG_RT_RSEL_MASK, MTK_IOCFG_RT_RSEL_011);
@@ -1012,6 +1050,170 @@ static inline int mtk_scp_configure_share_mem(MtkScpTransport *t) {
         if (rc != 0) return rc;
     }
     return 0;
+}
+
+/* ---- PMIC sensor power-rail bring-up (VIO18, VIO28, VLDO28 @ 2.8 V) ---- */
+typedef int (*MtkScpPmicRead16Fn)(void *ctx, uint16_t reg, uint16_t *out_val);
+typedef int (*MtkScpPmicWrite16Fn)(void *ctx, uint16_t reg, uint16_t val);
+
+typedef struct {
+    uint16_t swcid;
+    uint16_t vio18_pre;
+    uint16_t vio28_pre;
+    uint16_t vldo28_pre;
+    uint16_t vldo28_ana_pre;
+    uint16_t vio18_post;
+    uint16_t vio28_post;
+    uint16_t vldo28_post;
+    uint8_t  valid;
+    uint8_t  enabled_count;
+    uint8_t  reserved[2];
+} MtkScpPmicSnapshot;
+
+/* Ensure sensor LDOs (VIO18, VIO28, VLDO28 @ 2.8 V) are enabled before releasing
+ * SCP Core 0 reset. Idempotent; preserves VLDO28 voltage selector if already non-zero
+ * (e.g. 2.8 V or 3.0 V). Returns count of rails newly transitioned 0 -> 1. */
+static inline uint8_t mtk_scp_enable_sensor_rails(MtkScpPmicRead16Fn rd,
+                                                  MtkScpPmicWrite16Fn wr,
+                                                  void *ctx,
+                                                  MtkScpPmicSnapshot *snap) {
+    MtkScpPmicSnapshot local;
+    memset(&local, 0, sizeof(local));
+    if (!rd || !wr) {
+        if (snap) *snap = local;
+        return 0u;
+    }
+
+    uint16_t v = 0u;
+    if (!rd(ctx, MTK_PMIC_REG_SWCID, &v)) {
+        if (snap) *snap = local;
+        return 0u;
+    }
+    local.swcid = v;
+    local.valid = 1u;
+
+    const int ok18  = rd(ctx, MTK_PMIC_REG_VIO18_CON0, &local.vio18_pre);
+    const int ok28  = rd(ctx, MTK_PMIC_REG_VIO28_CON0, &local.vio28_pre);
+    const int okLdo = rd(ctx, MTK_PMIC_REG_VLDO28_CON0, &local.vldo28_pre);
+    const int okAna = rd(ctx, MTK_PMIC_REG_VLDO28_ANA, &local.vldo28_ana_pre);
+    local.vio18_post  = local.vio18_pre;
+    local.vio28_post  = local.vio28_pre;
+    local.vldo28_post = local.vldo28_pre;
+
+    if (ok18 && (local.vio18_pre & MTK_PMIC_LDO_EN_BIT) == 0u) {
+        if (wr(ctx, MTK_PMIC_REG_VIO18_CON0, (uint16_t)(local.vio18_pre | MTK_PMIC_LDO_EN_BIT))) {
+            local.enabled_count++;
+            (void)rd(ctx, MTK_PMIC_REG_VIO18_CON0, &local.vio18_post);
+        }
+    }
+    if (ok28 && (local.vio28_pre & MTK_PMIC_LDO_EN_BIT) == 0u) {
+        if (wr(ctx, MTK_PMIC_REG_VIO28_CON0, (uint16_t)(local.vio28_pre | MTK_PMIC_LDO_EN_BIT))) {
+            local.enabled_count++;
+            (void)rd(ctx, MTK_PMIC_REG_VIO28_CON0, &local.vio28_post);
+        }
+    }
+    if (okAna && (local.vldo28_ana_pre & MTK_PMIC_VLDO28_VOSEL_MASK) == 0u) {
+        const uint16_t anaNext = (uint16_t)((local.vldo28_ana_pre & ~MTK_PMIC_VLDO28_VOSEL_MASK) |
+                                            MTK_PMIC_VLDO28_VOSEL_2V8);
+        (void)wr(ctx, MTK_PMIC_REG_VLDO28_ANA, anaNext);
+    }
+    if (okLdo && (local.vldo28_pre & MTK_PMIC_LDO_EN_BIT) == 0u) {
+        if (wr(ctx, MTK_PMIC_REG_VLDO28_CON0, (uint16_t)(local.vldo28_pre | MTK_PMIC_LDO_EN_BIT))) {
+            local.enabled_count++;
+            (void)rd(ctx, MTK_PMIC_REG_VLDO28_CON0, &local.vldo28_post);
+        }
+    }
+
+    if (snap) *snap = local;
+    return local.enabled_count;
+}
+
+/* ---- SCP RV55 SRAM circular boot-log ASCII filter/extractor (host-testable) ---- */
+#define MTK_SCP_LOG_LINE_MAX 120u
+
+static inline int mtk_scp_ascii_contains_ci(const char *haystack, const char *needle) {
+    if (!haystack || !needle || !*needle) return 0;
+    for (const char *h = haystack; *h != '\0'; ++h) {
+        const char *a = h;
+        const char *b = needle;
+        while (*a != '\0' && *b != '\0') {
+            char ca = *a;
+            char cb = *b;
+            if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + ('a' - 'A'));
+            if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + ('a' - 'A'));
+            if (ca != cb) break;
+            ++a;
+            ++b;
+        }
+        if (*b == '\0') return 1;
+    }
+    return 0;
+}
+
+static inline int mtk_scp_log_line_interesting(const char *line) {
+    return mtk_scp_ascii_contains_ci(line, "stk833") ||
+           mtk_scp_ascii_contains_ci(line, "msa321") ||
+           mtk_scp_ascii_contains_ci(line, "af6133") ||
+           mtk_scp_ascii_contains_ci(line, "stk6a7") ||
+           mtk_scp_ascii_contains_ci(line, "accel")  ||
+           mtk_scp_ascii_contains_ci(line, "i2c-scp") ||
+           mtk_scp_ascii_contains_ci(line, "i2c0")   ||
+           mtk_scp_ascii_contains_ci(line, "eint");
+}
+
+/* Scan an SCP SRAM log buffer (0x10575008..0x10575BFF) and extract up to max_lines
+ * sanitized, deduplicated ASCII lines matching sensor/I2C keywords. If filter_only == 0,
+ * extracts the most recent non-empty printable lines (length >= 6) instead. */
+static inline uint32_t mtk_scp_extract_sram_log_lines(
+    const uint8_t *buf, size_t len,
+    char out_lines[][MTK_SCP_LOG_LINE_MAX], uint32_t max_lines,
+    int filter_only) {
+    if (!buf || len == 0u || !out_lines || max_lines == 0u) return 0u;
+
+    uint32_t emitted = 0u;
+    char cur[MTK_SCP_LOG_LINE_MAX];
+    size_t cur_len = 0u;
+
+    for (size_t i = 0u; i <= len; ++i) {
+        const uint8_t ch = (i < len) ? buf[i] : 0u;
+        if (ch == '\n' || ch == '\r' || ch == '\0') {
+            while (cur_len > 0u && cur[cur_len - 1u] == ' ') cur_len--;
+            cur[cur_len] = '\0';
+            if (cur_len >= 6u) {
+                const int keep = filter_only ? mtk_scp_log_line_interesting(cur) : 1;
+                if (keep) {
+                    const int dup = (emitted > 0u) &&
+                                    (strcmp(out_lines[(emitted - 1u) % max_lines], cur) == 0);
+                    if (!dup) {
+                        if (filter_only) {
+                            if (emitted < max_lines) {
+                                memcpy(out_lines[emitted], cur, cur_len + 1u);
+                                emitted++;
+                            }
+                        } else {
+                            /* Keep last max_lines in chronological order */
+                            if (emitted < max_lines) {
+                                memcpy(out_lines[emitted], cur, cur_len + 1u);
+                                emitted++;
+                            } else {
+                                for (uint32_t k = 1u; k < max_lines; ++k) {
+                                    memcpy(out_lines[k - 1u], out_lines[k], MTK_SCP_LOG_LINE_MAX);
+                                }
+                                memcpy(out_lines[max_lines - 1u], cur, cur_len + 1u);
+                            }
+                        }
+                    }
+                }
+            }
+            cur_len = 0u;
+        } else if (ch >= 0x20u && ch <= 0x7Eu) {
+            if (cur_len == 0u && ch == ' ') continue;
+            if (cur_len + 1u < MTK_SCP_LOG_LINE_MAX) {
+                cur[cur_len++] = (char)ch;
+            }
+        }
+    }
+    return emitted;
 }
 
 #ifdef __cplusplus

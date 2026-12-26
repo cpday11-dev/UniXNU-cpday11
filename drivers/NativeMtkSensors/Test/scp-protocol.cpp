@@ -229,13 +229,27 @@ static void testEndToEndTransportSimulation() {
     t.sleep_ms = fakeSleepMs;
     t.now_us   = fakeNowUs;
 
-    // 1. Pinmux + clock ungate check
+    // Pre-populate SMT bits on GPIO132/133 so we verify mtk_scp_configure_pins_and_clock clears them.
+    mtk_scp_write32(fakeBl, MTK_IOCFG_BL_SMT_OFF, MTK_IOCFG_BL_SMT_132_133 | (1u << 2));
+
+    // 1. Pinmux + clock ungate + GPIO2 (stk833x EINT2) + DIR4_CLR + SMT=0 clear on GPIO132/133 check
     mtk_scp_configure_pins_and_clock(&t);
     assert(mtk_scp_read32(fakeTop, MTK_TOP_CLK_CFG_0_CLR) == MTK_TOP_CLK_SCP_PDN_BIT);
     assert(mtk_scp_read32(fakeTop, MTK_TOP_CLK_CFG_UPDATE0) == MTK_TOP_CLK_SCP_UPD_BIT);
+    assert(mtk_scp_read32(fakePio, MTK_PIO_DIR4_CLR) ==
+           (MTK_PIO_GPIO132_133_BITS | MTK_PIO_GPIO148_149_BITS));
     assert(mtk_scp_read32(fakePio, MTK_PIO_MODE16_SET) == MTK_PIO_SCP_I2C_FUNC2);
     assert(mtk_scp_read32(fakePio, MTK_PIO_MODE18_SET) == MTK_PIO_SCP_I2C_FUNC2);
+    assert(mtk_scp_read32(fakePio, MTK_PIO_MODE0_CLR) == MTK_PIO_GPIO2_MODE_MASK);
+    assert(mtk_scp_read32(fakePio, MTK_PIO_DIR0_CLR) == MTK_PIO_GPIO2_BIT);
+    assert(mtk_scp_read32(fakeBl, MTK_IOCFG_BL_IES_OFF) == MTK_IOCFG_BL_IES_132_133);
+    assert(mtk_scp_read32(fakeBl, MTK_IOCFG_BL_SMT_OFF) == (1u << 2)); // GPIO132/133 SMT cleared, others preserved
+    assert(mtk_scp_read32(fakeBl, MTK_IOCFG_BL_PU_OFF) == MTK_IOCFG_BL_PUPD_132_133);
     assert(mtk_scp_read32(fakeBl, MTK_IOCFG_BL_RSEL_OFF) == MTK_IOCFG_BL_RSEL_011);
+    assert(mtk_scp_read32(fakeRt, MTK_IOCFG_RT_IES_OFF) ==
+           (MTK_IOCFG_RT_148_149_BITS | MTK_IOCFG_RT_GPIO2_BIT));
+    assert(mtk_scp_read32(fakeRt, MTK_IOCFG_RT_SMT_OFF) ==
+           (MTK_IOCFG_RT_148_149_BITS | MTK_IOCFG_RT_GPIO2_BIT));
     assert(mtk_scp_read32(fakeRt, MTK_IOCFG_RT_RSEL_OFF) == MTK_IOCFG_RT_RSEL_011);
 
     // 2. Simulate SCP clearing awake-lock bit immediately upon polling:
@@ -309,6 +323,106 @@ static void testEndToEndTransportSimulation() {
     assert(rx.sensor_type == MTK_SCP_SENSOR_ACCEL && rx.value[1] == -9807);
 }
 
+struct FakePmicRegs {
+    uint16_t swcid = 0x6601u;
+    uint16_t vio18 = 0x0001u;
+    uint16_t vio28 = 0x0000u;
+    uint16_t vldo28 = 0x0000u;
+    uint16_t vldo28Ana = 0x0000u;
+    uint32_t writeCount = 0u;
+    bool     failReads = false;
+};
+
+static int fakePmicRead(void *ctx, uint16_t reg, uint16_t *out) {
+    auto *p = static_cast<FakePmicRegs *>(ctx);
+    if (!p || p->failReads || !out) return 0;
+    switch (reg) {
+        case MTK_PMIC_REG_SWCID:       *out = p->swcid; return 1;
+        case MTK_PMIC_REG_VIO18_CON0:  *out = p->vio18; return 1;
+        case MTK_PMIC_REG_VIO28_CON0:  *out = p->vio28; return 1;
+        case MTK_PMIC_REG_VLDO28_CON0: *out = p->vldo28; return 1;
+        case MTK_PMIC_REG_VLDO28_ANA:  *out = p->vldo28Ana; return 1;
+        default: return 0;
+    }
+}
+
+static int fakePmicWrite(void *ctx, uint16_t reg, uint16_t val) {
+    auto *p = static_cast<FakePmicRegs *>(ctx);
+    if (!p || p->failReads) return 0;
+    p->writeCount++;
+    switch (reg) {
+        case MTK_PMIC_REG_VIO18_CON0:  p->vio18 = val; return 1;
+        case MTK_PMIC_REG_VIO28_CON0:  p->vio28 = val; return 1;
+        case MTK_PMIC_REG_VLDO28_CON0: p->vldo28 = val; return 1;
+        case MTK_PMIC_REG_VLDO28_ANA:  p->vldo28Ana = val; return 1;
+        default: return 0;
+    }
+}
+
+static void testPmicSensorRails() {
+    // 1. NULL callbacks -> safe no-op
+    MtkScpPmicSnapshot snap{};
+    assert(mtk_scp_enable_sensor_rails(nullptr, nullptr, nullptr, &snap) == 0u);
+    assert(snap.valid == 0u && snap.enabled_count == 0u);
+
+    // 2. VIO18 already on, VIO28 & VLDO28 cold-off with VLDO28_ANA selector == 0
+    FakePmicRegs pmic{};
+    assert(mtk_scp_enable_sensor_rails(fakePmicRead, fakePmicWrite, &pmic, &snap) == 2u);
+    assert(snap.valid == 1u && snap.swcid == 0x6601u);
+    assert(snap.vio18_pre == 1u && snap.vio18_post == 1u);
+    assert(snap.vio28_pre == 0u && snap.vio28_post == 1u);
+    assert(snap.vldo28_pre == 0u && snap.vldo28_post == 1u);
+    assert((pmic.vldo28Ana & MTK_PMIC_VLDO28_VOSEL_MASK) == MTK_PMIC_VLDO28_VOSEL_2V8);
+    assert(pmic.writeCount == 3u); // VIO28_CON0 + VLDO28_ANA + VLDO28_CON0
+
+    // 3. Second call is 100% idempotent (0 writes, 0 newly enabled)
+    pmic.writeCount = 0u;
+    assert(mtk_scp_enable_sensor_rails(fakePmicRead, fakePmicWrite, &pmic, &snap) == 0u);
+    assert(pmic.writeCount == 0u);
+
+    // 4. Preserve existing non-zero VLDO28_ANA selector (e.g. 3.0 V = 0x0300)
+    pmic.vldo28 = 0u;
+    pmic.vldo28Ana = 0x0300u;
+    pmic.writeCount = 0u;
+    assert(mtk_scp_enable_sensor_rails(fakePmicRead, fakePmicWrite, &pmic, &snap) == 1u);
+    assert(pmic.vldo28Ana == 0x0300u && pmic.vldo28 == 1u && pmic.writeCount == 1u);
+
+    // 5. Failed SWCID read -> invalid snapshot, 0 writes
+    pmic.failReads = true;
+    pmic.writeCount = 0u;
+    assert(mtk_scp_enable_sensor_rails(fakePmicRead, fakePmicWrite, &pmic, &snap) == 0u);
+    assert(snap.valid == 0u && pmic.writeCount == 0u);
+}
+
+static void testSramLogExtractor() {
+    const uint8_t raw[] =
+        "\x00\x01\xFFnoise\r\n"
+        "[I2C-SCP] 10: i2c0: poll wait fail transfer_timeout\n"
+        "[I2C-SCP] 10: i2c0: poll wait fail transfer_timeout\n" // duplicate collapsed
+        "   [accel] stk833x_init 42: stk833x pid = 0x37\r\n"
+        "unrelated boot line ok 12345\n"
+        "VTC af6133e: probe ok on i2c0\0"
+        "stk6a7x_als ready\n";
+
+    char lines[6][MTK_SCP_LOG_LINE_MAX];
+    const uint32_t n = mtk_scp_extract_sram_log_lines(raw, sizeof(raw) - 1u, lines, 6u, 1);
+    assert(n == 4u);
+    assert(strstr(lines[0], "I2C-SCP") != nullptr);
+    assert(strstr(lines[1], "stk833x pid = 0x37") != nullptr);
+    assert(strstr(lines[2], "af6133e") != nullptr);
+    assert(strstr(lines[3], "stk6a7x_als") != nullptr);
+
+    // Unfiltered fallback keeps last 2 non-empty lines when no keyword matches
+    const char plain[] = "first line here\nsecond line here\nthird line here\n";
+    assert(mtk_scp_extract_sram_log_lines(reinterpret_cast<const uint8_t *>(plain),
+                                          sizeof(plain) - 1u, lines, 4u, 1) == 0u);
+    const uint32_t tail = mtk_scp_extract_sram_log_lines(reinterpret_cast<const uint8_t *>(plain),
+                                                         sizeof(plain) - 1u, lines, 2u, 0);
+    assert(tail == 2u);
+    assert(strcmp(lines[0], "second line here") == 0);
+    assert(strcmp(lines[1], "third line here") == 0);
+}
+
 int main() {
     testCrc8();
     testShmOverlapGuard();
@@ -316,6 +430,8 @@ int main() {
     testUnitsAndOrientation();
     testHidDescriptorsAndPackers();
     testEndToEndTransportSimulation();
-    std::printf("PASS scp-protocol: CRC-8, SHM rings/wrap, RAM overlap guard, mount+units, 6-state orient, Apple HID descriptors, E2E mbox2 sim\n");
+    testPmicSensorRails();
+    testSramLogExtractor();
+    std::printf("PASS scp-protocol: CRC-8, SHM rings/wrap, RAM overlap guard, mount+units, 6-state orient, Apple HID descriptors, E2E mbox2 sim, PMIC LDO rails, SCP SRAM log filter\n");
     return 0;
 }

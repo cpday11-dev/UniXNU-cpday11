@@ -5,3 +5,5 @@
 03-offline-ignition-blob.patch
 04-mtkufs-personality.patch
 05-ilitek-touch-late-init.patch
+06-stage9a-mtk-late-init.patch
+08-stage9b-mtk-late-init.patch

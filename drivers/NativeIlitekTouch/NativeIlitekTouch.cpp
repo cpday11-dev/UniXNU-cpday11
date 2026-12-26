@@ -32,6 +32,8 @@
 //   ilitek-edge=0        Disable FromEdgeTip (0x800) slot-198 wrapper (default: 1)
 //   ilitek-query-info=0  Skip non-destructive TP_INFO / PANEL_INFO queries (default: 1)
 //   ilitek-buttons=0     Disable physical Consumer Control button polling (default: 1)
+//   ilitek-pwr-long-ms=N Single-key long-press Power -> Power+VolDown Slide-to-Power-Off
+//                        chord threshold in ms, 500..3000, or 0 to disable (default: 850)
 //   ilitek-rst-pulse=1   Opt-in 10 ms active-low GPIO152 touch reset pulse + 200 ms boot wait (default: 0)
 //   ilitek-diag=1        Verbose boot register dump + 1 Hz live console telemetry (default: 0)
 //   ilitek-synth=1       Opt-in single synthetic bottom-up swipe ~25 s after start (default: 0)
@@ -68,6 +70,7 @@ extern "C" volatile uint32_t native_ilitek_stage = 0;
 extern "C" volatile uint32_t native_ilitek_packets = 0;
 extern "C" volatile uint32_t native_ilitek_reports = 0;
 extern "C" volatile uint32_t native_ilitek_button_reports = 0;
+extern "C" volatile uint32_t native_ilitek_power_long_chords = 0;
 extern "C" volatile uint32_t native_ilitek_i2c_errors = 0;
 extern "C" volatile uint32_t native_ilitek_csum_errors = 0;
 extern "C" volatile uint32_t native_ilitek_contacts_down = 0;
@@ -369,8 +372,10 @@ private:
     native_ilitek::IlitekPanelConfig panelCfg;
     native_ilitek::IlitekContactTracker tracker;
     native_ilitek::IlitekButtonDebouncer buttonDebouncer;
+    native_ilitek::IlitekPowerLongChord powerLongChord;
 
     uint32_t pollPeriodMs = kDefaultPollMs;
+    uint32_t powerLongTriggerMs = native_ilitek::kIlitekPowerLongDefaultTriggerMs;
     bool eintLatchEnabled = false;
     bool edgeHookEnabled = true;
     bool buttonsEnabled = true;
@@ -900,12 +905,18 @@ void NativeIlitekTouch::pollButtons() {
     const uint8_t rawPressed = bus.sampleButtons(&validMask);
     lastBtnMask = rawPressed;
     lastBtnValid = validMask;
+    native_ilitek::IlitekHidButtonReport debouncedRep;
+    (void)native_ilitek::ilitek_button_debouncer_update(
+        &buttonDebouncer, rawPressed, validMask, &debouncedRep);
     native_ilitek::IlitekHidButtonReport rep;
-    if (native_ilitek::ilitek_button_debouncer_update(&buttonDebouncer, rawPressed, validMask, &rep)) {
+    if (native_ilitek::ilitek_power_long_update(
+            &powerLongChord, buttonDebouncer.reportedMask, ilitekNowUs(), &rep)) {
+        native_ilitek_power_long_chords = powerLongChord.triggerCount;
         emitButtonReport(rep);
         if (diagEnabled) {
-            IOLog("NativeIlitekTouch[BTN]: mask=0x%x valid=0x%x raw=0x%x\n",
-                  rep.buttons, validMask, rawPressed);
+            IOLog("NativeIlitekTouch[BTN]: hid=0x%x phys=0x%x valid=0x%x raw=0x%x plc=%u(n=%u)\n",
+                  rep.buttons, buttonDebouncer.reportedMask, validMask, rawPressed,
+                  powerLongChord.state, powerLongChord.triggerCount);
         }
     }
 }
@@ -920,13 +931,14 @@ void NativeIlitekTouch::logDiagPeriodic() {
     }
     const char g9 = bus.isTouchIntLow() ? 'L' : 'H';
     IOLog("NativeIlitekTouch[DIAG]: g9=%c e9=%u i2c=(ok=%u idle=%u err=%u rc=%d intr=0x%x dbg=0x%x) "
-          "csum=%u pkts=%u hid=%u(0x%x) btn=%u(0x%x/v=0x%x) edg=(%u,%u,%u,%u) "
+          "csum=%u pkts=%u hid=%u(0x%x) btn=%u(0x%x/v=0x%x/plc=%u:%u) edg=(%u,%u,%u,%u) "
           "raw=%02x%02x%02x%02x%02x%02x%02x%02x xy=(%u,%u,c=%u)\n",
           g9, eint9HitCount, i2cOkCount, i2cIdleCount,
           native_ilitek_i2c_errors, lastI2cRc, bus.lastIntrStat, bus.lastDebugStat,
           native_ilitek_csum_errors, native_ilitek_packets,
           native_ilitek_reports, static_cast<unsigned>(lastHidRc),
           native_ilitek_button_reports, lastBtnMask, lastBtnValid,
+          powerLongChord.state, powerLongChord.triggerCount,
           native_ilitek_edge_stats[0], native_ilitek_edge_stats[1],
           native_ilitek_edge_stats[2], native_ilitek_edge_stats[3],
           lastRawHead[0], lastRawHead[1], lastRawHead[2], lastRawHead[3],
@@ -1004,10 +1016,12 @@ IOReturn NativeIlitekTouch::stopOnWorkLoop(OSObject *owner, void *, void *, void
         native_ilitek_contacts_down = 0u;
         self->emitHidReport(liftRep);
     }
-    if (self->buttonDebouncer.reportedMask != 0u) {
+    if (self->powerLongChord.outputMask != 0u || self->buttonDebouncer.reportedMask != 0u) {
         native_ilitek::IlitekHidButtonReport relBtn = {
             native_ilitek::kIlitekHidButtonReportId, 0u};
         self->buttonDebouncer.reportedMask = 0u;
+        self->powerLongChord.outputMask = 0u;
+        self->powerLongChord.state = native_ilitek::kIlitekPwrLongIdle;
         self->emitButtonReport(relBtn);
     }
     return kIOReturnSuccess;
@@ -1051,6 +1065,19 @@ bool NativeIlitekTouch::start(IOService *provider) {
     PE_parse_boot_argn("ilitek-buttons", &btnEn, sizeof(btnEn));
     buttonsEnabled = (btnEn != 0u);
 
+    uint32_t pwrLongMs = native_ilitek::kIlitekPowerLongDefaultTriggerMs;
+    if (PE_parse_boot_argn("ilitek-pwr-long-ms", &pwrLongMs, sizeof(pwrLongMs))) {
+        if (pwrLongMs != 0u) {
+            if (pwrLongMs < native_ilitek::kIlitekPowerLongMinTriggerMs) {
+                pwrLongMs = native_ilitek::kIlitekPowerLongMinTriggerMs;
+            }
+            if (pwrLongMs > native_ilitek::kIlitekPowerLongMaxTriggerMs) {
+                pwrLongMs = native_ilitek::kIlitekPowerLongMaxTriggerMs;
+            }
+        }
+    }
+    powerLongTriggerMs = pwrLongMs;
+
     uint32_t doQuery = 1u;
     PE_parse_boot_argn("ilitek-query-info", &doQuery, sizeof(doQuery));
 
@@ -1068,6 +1095,7 @@ bool NativeIlitekTouch::start(IOService *provider) {
     native_ilitek::ilitek_panel_config_default(&panelCfg);
     native_ilitek::ilitek_tracker_reset(&tracker);
     native_ilitek::ilitek_button_debouncer_reset(&buttonDebouncer);
+    native_ilitek::ilitek_power_long_init(&powerLongChord, powerLongTriggerMs);
 
     if (!mapHardware()) {
         IOLog("NativeIlitekTouch: failed to map MT6789 I2C0/APDMA/DMA bounce memory\n");
@@ -1139,9 +1167,9 @@ bool NativeIlitekTouch::start(IOService *provider) {
     __atomic_store_n(&running, 1u, __ATOMIC_RELEASE);
     pollTimer->setTimeoutMS(pollPeriodMs);
     native_ilitek_stage = 5u;
-    IOLog("NativeIlitekTouch: started (poll=%ums eint_latch=%u edge=%u buttons=%u diag=%u)\n",
+    IOLog("NativeIlitekTouch: started (poll=%ums eint_latch=%u edge=%u buttons=%u pwr_long_ms=%u diag=%u)\n",
           pollPeriodMs, eintLatchEnabled ? 1u : 0u, edgeHookEnabled ? 1u : 0u,
-          buttonsEnabled ? 1u : 0u, diagEnabled ? 1u : 0u);
+          buttonsEnabled ? 1u : 0u, powerLongTriggerMs, diagEnabled ? 1u : 0u);
     return true;
 }
 

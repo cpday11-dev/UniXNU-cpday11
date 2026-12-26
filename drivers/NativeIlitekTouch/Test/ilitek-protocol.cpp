@@ -196,6 +196,122 @@ int main() {
     assert(ilitek_button_debouncer_update(&db, 0x01u, 0x0Fu, &btnRep) == 1);
     assert(btnRep.buttons == 0x01u);
 
+    // 7b. Per-bit debounce immunity + transient PMIC/pwrap !validMask dropout guard.
+    ilitek_button_debouncer_reset(&db);
+    // Arm all 4 bits by observing all released.
+    assert(ilitek_button_debouncer_update(&db, 0x00u, 0x0Fu, &btnRep) == 0);
+    // Hold Power (bit 1) for 2 ticks -> emits 0x02.
+    assert(ilitek_button_debouncer_update(&db, kIlitekBtnPowerBit, 0x0Fu, &btnRep) == 0);
+    assert(ilitek_button_debouncer_update(&db, kIlitekBtnPowerBit, 0x0Fu, &btnRep) == 1);
+    assert(btnRep.buttons == kIlitekBtnPowerBit);
+    // Simulate 5 transient PMIC read failures (validMask drops Power & VolDown bits 1,3):
+    // debouncer MUST preserve Power held with zero phantom release!
+    for (unsigned t = 0u; t < 5u; ++t) {
+        assert(ilitek_button_debouncer_update(&db, 0x00u, kIlitekBtnHomeBit | kIlitekBtnVolUpBit, &btnRep) == 0);
+        assert(db.reportedMask == kIlitekBtnPowerBit);
+    }
+    // Cross-key 1-tick VolUp bounce while Power stays held must NOT disturb Power!
+    assert(ilitek_button_debouncer_update(&db, kIlitekBtnPowerBit | kIlitekBtnVolUpBit, 0x0Fu, &btnRep) == 0);
+    assert(ilitek_button_debouncer_update(&db, kIlitekBtnPowerBit, 0x0Fu, &btnRep) == 0);
+    assert(db.reportedMask == kIlitekBtnPowerBit);
+    // Sustained 2-tick VolUp press while Power stays held -> emits simultaneous Power|VolUp (0x06)!
+    assert(ilitek_button_debouncer_update(&db, kIlitekBtnPowerBit | kIlitekBtnVolUpBit, 0x0Fu, &btnRep) == 0);
+    assert(ilitek_button_debouncer_update(&db, kIlitekBtnPowerBit | kIlitekBtnVolUpBit, 0x0Fu, &btnRep) == 1);
+    assert(btnRep.buttons == (kIlitekBtnPowerBit | kIlitekBtnVolUpBit));
+    // Sustained dead PMIC (>= 16 consecutive invalid ticks + 2 debounce ticks) fail-safe releases Power
+    // while keeping valid VolUp intact!
+    int sawFailSafe = 0;
+    for (unsigned t = 0u; t < 20u; ++t) {
+        if (ilitek_button_debouncer_update(&db, kIlitekBtnVolUpBit, kIlitekBtnHomeBit | kIlitekBtnVolUpBit, &btnRep)) {
+            assert(btnRep.buttons == kIlitekBtnVolUpBit);
+            sawFailSafe = 1;
+            break;
+        }
+    }
+    assert(sawFailSafe == 1);
+
+    // 7c. Single-key long-press Power -> Slide-to-Power-Off chord state machine (21H461 home-button-type=2).
+    IlitekPowerLongChord plc;
+    ilitek_power_long_init(&plc, kIlitekPowerLongDefaultTriggerMs);
+    uint64_t tUs = 1000000ULL;
+    // Short tap (200 ms < 850 ms): 100% raw pass-through, zero chords.
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs, &btnRep) == 1);
+    assert(btnRep.buttons == kIlitekBtnPowerBit);
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs + 200000ULL, &btnRep) == 0);
+    assert(ilitek_power_long_update(&plc, 0u, tUs + 210000ULL, &btnRep) == 1);
+    assert(btnRep.buttons == 0u && plc.triggerCount == 0u);
+
+    // Native Power + VolUp chord (both held 1.5 s): blocked=1, 100% raw pass-through, zero synthetic chord.
+    tUs = 2000000ULL;
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs, &btnRep) == 1);
+    assert(btnRep.buttons == kIlitekBtnPowerBit);
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit | kIlitekBtnVolUpBit, tUs + 50000ULL, &btnRep) == 1);
+    assert(btnRep.buttons == (kIlitekBtnPowerBit | kIlitekBtnVolUpBit) && plc.blocked == 1u);
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit | kIlitekBtnVolUpBit, tUs + 1500000ULL, &btnRep) == 0);
+    // Releasing VolUp while still holding Power stays blocked until Power is also released.
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs + 1600000ULL, &btnRep) == 1);
+    assert(btnRep.buttons == kIlitekBtnPowerBit && plc.blocked == 1u);
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs + 3000000ULL, &btnRep) == 0);
+    assert(plc.triggerCount == 0u);
+    assert(ilitek_power_long_update(&plc, 0u, tUs + 3100000ULL, &btnRep) == 1);
+    assert(btnRep.buttons == 0u && plc.blocked == 0u);
+
+    // Single-key long-press Power (held 2.6 s):
+    //   0..849 ms: Power down (0x02)
+    //   850..909 ms: clean release gap (0x00)
+    //   910..2159 ms: simultaneous Power|VolDown (0x0A, 1250 ms > 1100 ms LockVolumeButtons-Shutdown)
+    //   2160 ms: clean release (0x00) into Done state until physical release
+    tUs = 10000000ULL;
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs, &btnRep) == 1);
+    assert(btnRep.buttons == kIlitekBtnPowerBit && plc.state == kIlitekPwrLongHolding);
+    // Backward clock resilience (must not underflow).
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs - 1000ULL, &btnRep) == 0);
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs + 840000ULL, &btnRep) == 0);
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs + 850000ULL, &btnRep) == 1);
+    assert(btnRep.buttons == 0u && plc.state == kIlitekPwrLongGap);
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs + 900000ULL, &btnRep) == 0);
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs + 910000ULL, &btnRep) == 1);
+    assert(btnRep.buttons == (kIlitekBtnPowerBit | kIlitekBtnVolDownBit));
+    assert(plc.state == kIlitekPwrLongChord && plc.triggerCount == 1u);
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs + 2150000ULL, &btnRep) == 0);
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs + 2160000ULL, &btnRep) == 1);
+    assert(btnRep.buttons == 0u && plc.state == kIlitekPwrLongDone);
+    // Holding Power longer stays cleanly silent (no second trigger, no re-lock).
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs + 4000000ULL, &btnRep) == 0);
+    // Physical release resets cleanly to Idle with no extra HID event.
+    assert(ilitek_power_long_update(&plc, 0u, tUs + 4100000ULL, &btnRep) == 0);
+    assert(plc.state == kIlitekPwrLongIdle);
+
+    // Early physical Power release mid-chord (t = 1200 ms): chord MUST stay latched
+    // for the full 1250 ms (> 1100 ms) so iPad never takes an accidental screenshot!
+    tUs = 20000000ULL;
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs, &btnRep) == 1);
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs + 850000ULL, &btnRep) == 1);
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs + 910000ULL, &btnRep) == 1);
+    assert(btnRep.buttons == (kIlitekBtnPowerBit | kIlitekBtnVolDownBit));
+    // User lets go at t + 1200 ms: MUST stay 0x0A until t + 2160 ms!
+    assert(ilitek_power_long_update(&plc, 0u, tUs + 1200000ULL, &btnRep) == 0);
+    assert(plc.outputMask == (kIlitekBtnPowerBit | kIlitekBtnVolDownBit));
+    assert(ilitek_power_long_update(&plc, 0u, tUs + 2160000ULL, &btnRep) == 1);
+    assert(btnRep.buttons == 0u && plc.state == kIlitekPwrLongIdle && plc.triggerCount == 2u);
+
+    // Release during Gap (t = 880 ms) cleanly aborts with no chord emitted.
+    tUs = 30000000ULL;
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs, &btnRep) == 1);
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs + 850000ULL, &btnRep) == 1);
+    assert(btnRep.buttons == 0u && plc.state == kIlitekPwrLongGap);
+    assert(ilitek_power_long_update(&plc, 0u, tUs + 880000ULL, &btnRep) == 0);
+    assert(plc.state == kIlitekPwrLongIdle && plc.triggerCount == 2u);
+
+    // Disabled mode (triggerMs == 0): 100% raw pass-through even after 5 s hold.
+    ilitek_power_long_init(&plc, 0u);
+    tUs = 40000000ULL;
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs, &btnRep) == 1);
+    assert(btnRep.buttons == kIlitekBtnPowerBit);
+    assert(ilitek_power_long_update(&plc, kIlitekBtnPowerBit, tUs + 5000000ULL, &btnRep) == 0);
+    assert(ilitek_power_long_update(&plc, 0u, tUs + 5100000ULL, &btnRep) == 1);
+    assert(btnRep.buttons == 0u && plc.triggerCount == 0u);
+
     // 8. MT6789 MMIO: pinmux/IOCFG, unconditional 400 kHz timing (even with non-zero POR TIMING),
     //    EINT9 latch, and physical button sampling.
     alignas(4) uint8_t fakeI2c[0x100] = {};

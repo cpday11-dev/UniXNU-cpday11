@@ -11,6 +11,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
+#include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <libkern/OSKextLib.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
@@ -19,7 +20,7 @@ extern "C" {
 extern volatile uint32_t native_mtk_battery_stage;
 extern volatile int32_t native_mtk_battery_stats[16];
 extern bool mtk_pwrap_available(void);
-extern IOService *native_mtk_battery_allocate(void);
+extern IOPMPowerSource *native_mtk_battery_allocate(void);
 extern void _GLOBAL__sub_I_NativeMtkBattery_cpp(void)
     __asm__("__GLOBAL__sub_I_NativeMtkBattery.cpp");
 extern OSReturn OSKextRegisterBoardClasses(const char *kmodName, void (*initFn)(void));
@@ -70,7 +71,11 @@ extern "C" void native_mtk_battery_late_probe(void) {
         return;
     }
 
-    IOService *device = native_mtk_battery_allocate();
+    // IMPORTANT: Keep static type IOPMPowerSource* so device->init() dispatches
+    // IOPMPowerSource::init(void) (vtable slot 13, +0x68) rather than
+    // IOService::init(OSDictionary* = nullptr) (vtable slot 21, +0xA8), which
+    // would skip allocating IOPMPowerSource::properties and all OSSymbol keys.
+    IOPMPowerSource *device = native_mtk_battery_allocate();
     if (!device) {
         IOLog("NativeMtkBattery: allocation failed\n");
         return;

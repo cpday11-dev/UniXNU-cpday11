@@ -1,0 +1,32 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1321,6 +1321,28 @@ bsd_autoconf(void)
+ 	extern void native_ilitek_touch_late_probe(void);
+ 	native_ilitek_touch_late_probe();
+ #endif
++#if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_MTK_SYSTEM) && XNU_NATIVE_MTK_SYSTEM
++	/* Start Coolpad CPDAY11 MT6789 system platform driver (PSCI+TOPRGU
++	 * Reboot/PowerOff, LVTS Thermal + cpufreq-hw, persistent IONVRAMController,
++	 * MT6358 ERM Vibrator) after IOBSD publication and NativeMtkPwrap.
++	 */
++	extern void native_mtk_system_late_probe(void);
++	native_mtk_system_late_probe();
++#endif
++#if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_MTK_DISPLAY) && XNU_NATIVE_MTK_DISPLAY
++	/* Start Coolpad CPDAY11 MT6789 mmsys/ovl0/rdma0/dsi0 display engine
++	 * after IOBSD publication (QEMU dead-bus guarded before registration).
++	 */
++	extern void native_mtk_display_late_probe(void);
++	native_mtk_display_late_probe();
++#endif
++#if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_MTK_MALI) && XNU_NATIVE_MTK_MALI
++	/* Start Coolpad CPDAY11 MT6789 Mali-G57 MC2 (0x9093) GPU driver after
++	 * IOBSD publication and NativeMtkPwrap (mtk-mali-accel=0 by default).
++	 */
++	extern void native_mtk_mali_late_probe(void);
++	native_mtk_mali_late_probe();
++#endif
+ 	return result;
+ }
+ 

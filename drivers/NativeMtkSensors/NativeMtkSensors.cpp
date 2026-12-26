@@ -52,6 +52,12 @@ extern "C" {
 extern unsigned long gPhysBase;
 extern unsigned long gPhysSize;
 
+// Shared NativeMtkPwrap C ABI (weak fallback in MtkSensorsPwrapStubs.c;
+// strongly overridden by libNativeMtkPwrap.a at kernel link).
+extern bool mtk_pwrap_available(void);
+extern bool mtk_pwrap_read16(uint16_t reg, uint16_t *out_val);
+extern bool mtk_pwrap_write16(uint16_t reg, uint16_t val);
+
 // Observable stage & counters:
 //   0 not started          4 BL31 SMC released, waiting SCP READY0
 //   1 disabled by bootarg  5 SCP READY0 + Sensorhub 2.0 READY + 6 SHM rings up
@@ -60,6 +66,7 @@ extern unsigned long gPhysSize;
 volatile uint32_t native_mtk_sensors_stage = 0u;
 volatile uint32_t native_mtk_sensors_found_mask = 0u;
 volatile uint32_t native_mtk_sensors_published_mask = 0u;
+volatile uint32_t native_mtk_sensors_all_types_mask = 0u;
 volatile uint32_t native_mtk_sensors_samples[MTK_HID_KIND_COUNT] = {0u, 0u, 0u, 0u};
 volatile uint32_t native_mtk_sensors_reports = 0u;
 volatile uint32_t native_mtk_sensors_errors = 0u;
@@ -92,6 +99,14 @@ static uint64_t scpNowUs() {
 
 static uint64_t scpNowMs() {
     return scpNowUs() / 1000ULL;
+}
+
+static int scpPmicRead16(void *, uint16_t reg, uint16_t *outVal) {
+    return mtk_pwrap_read16(reg, outVal) ? 1 : 0;
+}
+
+static int scpPmicWrite16(void *, uint16_t reg, uint16_t val) {
+    return mtk_pwrap_write16(reg, val) ? 1 : 0;
 }
 
 static uint64_t mtkSmcCall(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t a3) {
@@ -134,7 +149,7 @@ static bool registerSensorPersonalities(uint32_t kindMask) {
         const MtkHidSensorSpec *spec = mtk_hid_sensor_spec(kind);
         if (!spec) continue;
 
-        OSDictionary *dict = OSDictionary::withCapacity(14u);
+        OSDictionary *dict = OSDictionary::withCapacity(15u);
         OSDictionary *propMatch = OSDictionary::withCapacity(1u);
         OSArray *pairs = OSArray::withCapacity(1u);
         OSDictionary *pair = OSDictionary::withCapacity(2u);
@@ -145,12 +160,13 @@ static bool registerSensorPersonalities(uint32_t kindMask) {
         // (the kext that defines class IOHIDEventDriver).
         OSString *bundle = OSString::withCString("com.apple.iokit.IOHIDFamily");
         OSString *prod = OSString::withCString(spec->product);
+        OSString *hidDef = OSString::withCString("");
         OSNumber *score = OSNumber::withNumber(6000ULL, 32u);
         OSNumber *pageNum = OSNumber::withNumber(spec->page, 32u);
         OSNumber *usageNum = OSNumber::withNumber(spec->usage, 32u);
 
         bool ok = dict && propMatch && pairs && pair && ioClass && ioProv &&
-                  bundle && prod && score && pageNum && usageNum;
+                  bundle && prod && hidDef && score && pageNum && usageNum;
         if (ok) {
             propMatch->setObject("Product", prod);
             pair->setObject("DeviceUsagePage", pageNum);
@@ -166,6 +182,7 @@ static bool registerSensorPersonalities(uint32_t kindMask) {
             dict->setObject("PrimaryUsagePage", pageNum);
             dict->setObject("PrimaryUsage", usageNum);
             dict->setObject("Built-In", kOSBooleanTrue);
+            dict->setObject("HIDDefaultBehavior", hidDef);
             if (kind == MTK_HID_KIND_ALS) {
                 if (OSNumber *n = OSNumber::withNumber(1ULL, 32u)) {
                     dict->setObject("Placement", n);
@@ -179,6 +196,7 @@ static bool registerSensorPersonalities(uint32_t kindMask) {
         OSSafeReleaseNULL(usageNum);
         OSSafeReleaseNULL(pageNum);
         OSSafeReleaseNULL(score);
+        OSSafeReleaseNULL(hidDef);
         OSSafeReleaseNULL(prod);
         OSSafeReleaseNULL(bundle);
         OSSafeReleaseNULL(ioProv);
@@ -198,6 +216,7 @@ static void stampSensorProperties(IORegistryEntry *entry, uint32_t kind) {
     const MtkHidSensorSpec *spec = mtk_hid_sensor_spec(kind);
     if (!entry || !spec) return;
     entry->setProperty("Built-In", kOSBooleanTrue);
+    entry->setProperty("NativeSandboxGrantProcess", "locationd,backboardd,SpringBoard,CoreMotion");
     entry->setProperty("PrimaryUsagePage", static_cast<unsigned long long>(spec->page), 32u);
     entry->setProperty("PrimaryUsage", static_cast<unsigned long long>(spec->usage), 32u);
     if (kind == MTK_HID_KIND_ALS) {
@@ -262,7 +281,7 @@ public:
             if (args->structureInputSize == 1u && room >= 10u &&
                 st >= MTK_ORIENT_PORTRAIT && st < MTK_ORIENT_STATES) {
                 uint8_t reply[10];
-                const uint32_t n = mtk_hid_pack_spu_orient_reply(reply, cmdByte, st, scpNowUs());
+                const uint32_t n = mtk_hid_pack_spu_orient_reply(reply, cmdByte, st, mach_absolute_time());
                 if (n == 10u) {
                     memcpy(args->structureOutput, reply, 10u);
                     args->structureOutputSize = 10u;
@@ -355,7 +374,6 @@ bool NativeMtkSensorDevice::start(IOService *provider) {
     stampSensorProperties(this, sensorKind);
 
     if (sensorKind == MTK_HID_KIND_ORIENT) {
-        setProperty("NativeSandboxGrantProcess", "*");
         OSDictionary *plugins = OSDictionary::withCapacity(1u);
         OSString *path = OSString::withCString(MTK_SPU_PLUGIN_PATH);
         if (plugins && path) {
@@ -430,7 +448,7 @@ static void replayOrientationState() {
     NativeMtkSensorDevice *dev = __atomic_load_n(&gSensorDevices[MTK_HID_KIND_ORIENT], __ATOMIC_ACQUIRE);
     if (!dev || st < MTK_ORIENT_PORTRAIT || st >= MTK_ORIENT_STATES) return;
     uint8_t r[10];
-    const uint64_t ts = scpNowUs();
+    const uint64_t ts = mach_absolute_time();
     mtk_hid_pack_orient_report(r, 0u, ts);
     dev->dispatchReport(r, sizeof(r));
     mtk_hid_pack_orient_report(r, static_cast<uint8_t>(1u << st), ts);
@@ -451,25 +469,29 @@ struct MtkScpHubState {
     IOMemoryMap *iocfgBlMap  = nullptr;
     IOMemoryMap *iocfgRtMap  = nullptr;
     IOMemoryMap *shmMap      = nullptr;
+    IOMemoryMap *sramLogMap  = nullptr;
 
-    MtkScpTransport xport{};
-    MtkOrientState  orient{};
+    MtkScpTransport    xport{};
+    MtkOrientState     orient{};
+    MtkScpPmicSnapshot pmicSnap{};
 
     uint32_t gainByType[MTK_SCP_SENSOR_MAX_TYPE]{};
-    uint32_t pollMs      = kDefaultPollMs;
-    bool     wantOrient  = true;
-    bool     wantGyro    = true;
-    bool     wantAls     = true;
-    bool     diag        = false;
-    uint32_t lastAlsSent = 0xFFFFFFFFu;
-    uint64_t lastAlsMs   = 0u;
-    uint64_t lastDiagMs  = 0u;
+    uint32_t loggedTypesMask = 0u;
+    uint32_t pollMs          = kDefaultPollMs;
+    bool     wantOrient      = true;
+    bool     wantGyro        = true;
+    bool     wantAls         = true;
+    bool     diag            = false;
+    uint32_t lastAlsSent     = 0xFFFFFFFFu;
+    uint64_t lastAlsMs       = 0u;
+    uint64_t lastDiagMs      = 0u;
 };
 
 static MtkScpHubState *gHub = nullptr;
 
 static void releaseHubMaps(MtkScpHubState *h) {
     if (!h) return;
+    OSSafeReleaseNULL(h->sramLogMap);
     OSSafeReleaseNULL(h->shmMap);
     OSSafeReleaseNULL(h->iocfgRtMap);
     OSSafeReleaseNULL(h->iocfgBlMap);
@@ -534,6 +556,8 @@ static bool probeHardwarePresent(MtkScpHubState *h) {
         releaseHubMaps(h);
         return false;
     }
+    // Optional SCP RV55 core0 SRAM circular boot-log page (mapped strictly after Gate 1+2).
+    h->sramLogMap = mapMmio(MTK_SCP_SRAM_LOG_PHYS, MTK_SCP_SRAM_LOG_SIZE, kIOMapInhibitCache);
 
     h->xport.cfg      = cfg;
     h->xport.mbox1    = mb1;
@@ -553,11 +577,63 @@ static bool probeHardwarePresent(MtkScpHubState *h) {
     h->xport.delay_us = scpDelayUs;
     h->xport.sleep_ms = scpSleepMs;
     h->xport.now_us   = scpNowUs;
+
+    // Configure SCP I2C0/I2C2 + GPIO2 (EINT2) pins synchronously on CPU0 BEFORE
+    // spawning scpWorkerThread and BEFORE _native_ilitek_touch_late_probe() so
+    // non-atomic iocfg_bl/iocfg_rt RMWs cannot race under smp=1.
+    mtk_scp_configure_pins_and_clock(&h->xport);
     return true;
+}
+
+static void dumpScpSramLog(MtkScpHubState *h, const char *reason) {
+    if (!h || !h->sramLogMap) return;
+    if (mtk_scp_awake_ipc(&h->xport, MTK_SCP_AWAKE_LOCK_BIT) != 0) {
+        IOLog("NativeMtkSensors: SCP SRAM log skipped (%s: awake_lock failed)\n", reason);
+        return;
+    }
+    uint8_t *raw = static_cast<uint8_t *>(IOMalloc(MTK_SCP_SRAM_LOG_BUF_LEN));
+    if (!raw) {
+        (void)mtk_scp_awake_ipc(&h->xport, MTK_SCP_AWAKE_UNLOCK_BIT);
+        return;
+    }
+    auto *sram = reinterpret_cast<volatile uint8_t *>(h->sramLogMap->getVirtualAddress());
+    mtk_scp_read_words(raw, sram + MTK_SCP_SRAM_LOG_BUF_OFF, MTK_SCP_SRAM_LOG_BUF_LEN);
+    (void)mtk_scp_awake_ipc(&h->xport, MTK_SCP_AWAKE_UNLOCK_BIT);
+
+    static constexpr uint32_t kMaxLines = 6u;
+    char lines[kMaxLines][MTK_SCP_LOG_LINE_MAX];
+    uint32_t n = mtk_scp_extract_sram_log_lines(raw, MTK_SCP_SRAM_LOG_BUF_LEN, lines, kMaxLines, 1);
+    if (n == 0u) {
+        n = mtk_scp_extract_sram_log_lines(raw, MTK_SCP_SRAM_LOG_BUF_LEN, lines, 2u, 0);
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+        IOLog("NativeMtkSensors[SCP-LOG:%s#%u]: %s\n", reason, i, lines[i]);
+    }
+    IOFree(raw, MTK_SCP_SRAM_LOG_BUF_LEN);
 }
 
 static bool bootScpCore0(MtkScpHubState *h) {
     MtkScpTransport *t = &h->xport;
+    // Let synchronous _native_ilitek_touch_late_probe() + NativeIlitekTouch::start()
+    // finish on CPU0 so non-atomic iocfg_bl RMWs never race under smp=1.
+    IOSleep(300);
+
+    // Ensure PMIC sensor power rails (VIO18, VIO28, VLDO28 @ 2.8 V) are ON
+    // before re-asserting I2C0/I2C2 pull-ups and releasing SCP Core 0 reset.
+    if (mtk_pwrap_available()) {
+        const uint8_t newlyOn = mtk_scp_enable_sensor_rails(
+            scpPmicRead16, scpPmicWrite16, nullptr, &h->pmicSnap);
+        IOLog("NativeMtkSensors: pmic swcid=0x%04x vio18=0x%x->0x%x vio28=0x%x->0x%x vldo28=0x%x->0x%x (ana=0x%x on=%u)\n",
+              h->pmicSnap.swcid,
+              h->pmicSnap.vio18_pre, h->pmicSnap.vio18_post,
+              h->pmicSnap.vio28_pre, h->pmicSnap.vio28_post,
+              h->pmicSnap.vldo28_pre, h->pmicSnap.vldo28_post,
+              h->pmicSnap.vldo28_ana_pre, newlyOn);
+        if (newlyOn > 0u) {
+            IOSleep(5); // LDO ramp + sensor POR (stk833x POR <= 2 ms)
+        }
+    }
+
     mtk_scp_configure_pins_and_clock(t);
 
     // Clear any stale mbox1/2/3 IRQ status before releasing SCP reset.
@@ -633,55 +709,96 @@ static bool discoverSensors(MtkScpHubState *h) {
     MtkScpTransport *t = &h->xport;
     if (!t->list_shm) return false;
 
-    bool gotList = false;
-    for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
-        mtk_scp_write32(t->list_shm, 0u, 0u); // rp = 0
-        t->have_list_wp = 0u;
-        if (mtk_scp_send_notify(t, MTK_SCP_SENSOR_INVALID, MTK_SENS_NOTIFY_LIST_CMD) != 0) {
+    // SCP RV32 broadcast_task_init_wait() waits at most 200 ms before emitting
+    // EVENT_READY, while task 0 probes msa321 (I2C0 0x62, 4 retries) -> stk833x
+    // (I2C0 0x0F, 3 retries). If ACCEL is absent on round 0, retry LIST across
+    // progressive delays up to ~3.5 s (0 ms extra delay when ACCEL is ready).
+    static constexpr uint32_t kRetryDelaysMs[6] = {0u, 250u, 500u, 750u, 1000u, 1000u};
+
+    uint32_t foundMask = 0u;
+    uint32_t allTypesMask = 0u;
+    bool anyListOk = false;
+
+    for (unsigned round = 0u; round < 6u; ++round) {
+        if (kRetryDelaysMs[round] > 0u) {
+            IOSleep(kRetryDelaysMs[round]);
+        }
+
+        bool gotList = false;
+        for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
+            mtk_scp_write32(t->list_shm, 0u, 0u); // rp = 0 (matches mtk_scp_sensorhub.c:1066)
+            t->have_list_wp = 0u;
+            if (mtk_scp_send_notify(t, MTK_SCP_SENSOR_INVALID, MTK_SENS_NOTIFY_LIST_CMD) != 0) {
+                continue;
+            }
+            const uint64_t deadline = scpNowUs() + 1000000ULL;
+            while (!t->have_list_wp && scpNowUs() < deadline) {
+                (void)mtk_scp_poll_mbox2(t);
+                if (!t->have_list_wp) IOSleep(10);
+            }
+            if (t->have_list_wp) {
+                gotList = true;
+                break;
+            }
+        }
+        if (!gotList) {
             continue;
         }
-        const uint64_t deadline = scpNowUs() + 1000000ULL;
-        while (!t->have_list_wp && scpNowUs() < deadline) {
-            (void)mtk_scp_poll_mbox2(t);
-            if (!t->have_list_wp) IOSleep(10);
+
+        MtkScpShmInfo chunk[16];
+        for (unsigned drain = 0u; drain < 16u; ++drain) {
+            const int32_t bytes = mtk_scp_shm_ring_read(t->list_shm, t->list_wp, chunk,
+                                                        sizeof(chunk), sizeof(chunk[0]));
+            if (bytes <= 0) break;
+            anyListOk = true;
+            const uint32_t count = static_cast<uint32_t>(bytes) / sizeof(chunk[0]);
+            for (uint32_t i = 0u; i < count; ++i) {
+                const uint8_t st = chunk[i].sensor_type;
+                if (st < 32u) {
+                    allTypesMask |= (1u << st);
+                }
+                if (st < MTK_SCP_SENSOR_MAX_TYPE && chunk[i].gain > 0u) {
+                    h->gainByType[st] = chunk[i].gain;
+                    if (st == MTK_SCP_SENSOR_ACCEL) foundMask |= (1u << MTK_HID_KIND_ACCEL);
+                    else if (st == MTK_SCP_SENSOR_GYRO) foundMask |= (1u << MTK_HID_KIND_GYRO);
+                    else if (st == MTK_SCP_SENSOR_LIGHT) foundMask |= (1u << MTK_HID_KIND_ALS);
+                    const uint32_t logBit = (st < 32u) ? (1u << st) : 0u;
+                    if (logBit == 0u || (h->loggedTypesMask & logBit) == 0u) {
+                        h->loggedTypesMask |= logBit;
+                        char hwName[17];
+                        memcpy(hwName, chunk[i].name, 16u);
+                        hwName[16] = '\0';
+                        IOLog("NativeMtkSensors: found type=%u hw='%s' gain=%u (round=%u)\n",
+                              st, hwName, chunk[i].gain, round);
+                    }
+                }
+            }
         }
-        if (t->have_list_wp) {
-            gotList = true;
+
+        if ((foundMask & (1u << MTK_HID_KIND_ACCEL)) != 0u) {
             break;
         }
     }
-    if (!gotList) {
-        IOLog("NativeMtkSensors: sensor LIST query timeout\n");
+
+    if (!anyListOk) {
+        IOLog("NativeMtkSensors: sensor LIST query timeout/empty\n");
+        dumpScpSramLog(h, "list-fail");
         return false;
     }
 
-    MtkScpShmInfo list[32];
-    const int32_t bytes = mtk_scp_shm_ring_read(t->list_shm, t->list_wp, list,
-                                                sizeof(list), sizeof(list[0]));
-    if (bytes <= 0) {
-        IOLog("NativeMtkSensors: sensor LIST ring read failed (%d)\n", bytes);
-        return false;
-    }
-
-    const uint32_t count = static_cast<uint32_t>(bytes) / sizeof(list[0]);
-    uint32_t foundMask = 0u;
-    for (uint32_t i = 0u; i < count; ++i) {
-        const uint8_t st = list[i].sensor_type;
-        if (st < MTK_SCP_SENSOR_MAX_TYPE && list[i].gain > 0u) {
-            h->gainByType[st] = list[i].gain;
-            if (st == MTK_SCP_SENSOR_ACCEL) foundMask |= (1u << MTK_HID_KIND_ACCEL);
-            else if (st == MTK_SCP_SENSOR_GYRO) foundMask |= (1u << MTK_HID_KIND_GYRO);
-            else if (st == MTK_SCP_SENSOR_LIGHT) foundMask |= (1u << MTK_HID_KIND_ALS);
-            char hwName[17];
-            memcpy(hwName, list[i].name, 16u);
-            hwName[16] = '\0';
-            IOLog("NativeMtkSensors: found type=%u hw='%s' gain=%u\n", st, hwName, list[i].gain);
-        }
-    }
     if ((foundMask & (1u << MTK_HID_KIND_ACCEL)) && h->wantOrient) {
         foundMask |= (1u << MTK_HID_KIND_ORIENT);
     }
     native_mtk_sensors_found_mask = foundMask;
+    native_mtk_sensors_all_types_mask = allTypesMask;
+
+    if ((foundMask & (1u << MTK_HID_KIND_ACCEL)) == 0u) {
+        IOLog("NativeMtkSensors: ACCEL absent after LIST retries (found=0x%x all_types=0x%x)\n",
+              foundMask, allTypesMask);
+        dumpScpSramLog(h, "no-accel");
+    } else if (h->diag) {
+        dumpScpSramLog(h, "boot");
+    }
     return foundMask != 0u;
 }
 
@@ -745,14 +862,14 @@ static void enableActiveSensors(MtkScpHubState *h) {
     batch.latency_ns = 0;
 
     if (pub & (1u << MTK_HID_KIND_ACCEL)) {
-        batch.delay_ns = static_cast<int64_t>(h->pollMs) * 1000000LL;
+        batch.delay_ns = 50000000LL; // 50 ms (20 Hz), exact Linux mtk_scp_sensorhub.c cadence
         if (mtk_scp_send_ctrl(&h->xport, MTK_SCP_SENSOR_ACCEL,
                               MTK_SENS_CTRL_ENABLE_CMD, &batch, sizeof(batch)) != 0) {
             __atomic_fetch_add(&native_mtk_sensors_errors, 1u, __ATOMIC_RELAXED);
         }
     }
     if (pub & (1u << MTK_HID_KIND_GYRO)) {
-        batch.delay_ns = static_cast<int64_t>(h->pollMs) * 1000000LL;
+        batch.delay_ns = 50000000LL; // 50 ms (20 Hz)
         if (mtk_scp_send_ctrl(&h->xport, MTK_SCP_SENSOR_GYRO,
                               MTK_SENS_CTRL_ENABLE_CMD, &batch, sizeof(batch)) != 0) {
             __atomic_fetch_add(&native_mtk_sensors_errors, 1u, __ATOMIC_RELAXED);
@@ -802,7 +919,7 @@ static void processDataSample(MtkScpHubState *h, const MtkScpShmData *d) {
             }
             if (NativeMtkSensorDevice *oDev = __atomic_load_n(&gSensorDevices[MTK_HID_KIND_ORIENT], __ATOMIC_ACQUIRE)) {
                 uint8_t r[10];
-                mtk_hid_pack_orient_report(r, static_cast<uint8_t>(1u << newOrient), scpNowUs());
+                mtk_hid_pack_orient_report(r, static_cast<uint8_t>(1u << newOrient), mach_absolute_time());
                 oDev->dispatchReport(r, sizeof(r));
             }
         }
@@ -858,6 +975,9 @@ static void scpWorkerThread(void *arg, wait_result_t) {
     IOLog("NativeMtkSensors: streaming active (poll=%ums found=0x%x pub=0x%x)\n",
           h->pollMs, native_mtk_sensors_found_mask, native_mtk_sensors_published_mask);
 
+    const uint64_t streamStartMs = scpNowMs();
+    bool triedAccelRawFallback = false;
+
     MtkScpShmData batch[16];
     for (;;) {
         (void)mtk_scp_poll_mbox2(&h->xport);
@@ -878,11 +998,42 @@ static void scpWorkerThread(void *arg, wait_result_t) {
                 }
             }
         }
+        const uint64_t now = scpNowMs();
+        if (!triedAccelRawFallback &&
+            (native_mtk_sensors_published_mask & (1u << MTK_HID_KIND_ACCEL)) != 0u &&
+            native_mtk_sensors_samples[MTK_HID_KIND_ACCEL] == 0u &&
+            now >= streamStartMs + 1000u) {
+            triedAccelRawFallback = true;
+            const int rawRc = mtk_scp_send_ctrl(&h->xport, MTK_SCP_SENSOR_ACCEL,
+                                                MTK_SENS_CTRL_ENABLE_RAW_CMD, nullptr, 0u);
+            if (rawRc != 0) {
+                __atomic_fetch_add(&native_mtk_sensors_errors, 1u, __ATOMIC_RELAXED);
+            }
+            if (h->diag) {
+                IOLog("NativeMtkSensors: accel ENABLE_RAW fallback rc=%d\n", rawRc);
+            }
+        }
         if (h->diag) {
-            const uint64_t now = scpNowMs();
             if (now >= h->lastDiagMs + 5000u) {
                 h->lastDiagMs = now;
-                IOLog("NativeMtkSensors[DIAG]: a=%u o=%u(%d) g=%u l=%u(%u lux) rep=%u err=%u\n",
+                const uint32_t m16 = h->xport.pio
+                    ? mtk_scp_read32(h->xport.pio, MTK_PIO_MODE16) : 0u;
+                const uint32_t din4 = h->xport.pio
+                    ? mtk_scp_read32(h->xport.pio, MTK_PIO_DIN4) : 0u;
+                const uint32_t i2c0Lines = (din4 >> 4) & 0x3u;
+                const uint32_t bl50 = h->xport.iocfg_bl
+                    ? mtk_scp_read32(h->xport.iocfg_bl, MTK_IOCFG_BL_IES_OFF) : 0u;
+                const uint32_t bl60 = h->xport.iocfg_bl
+                    ? mtk_scp_read32(h->xport.iocfg_bl, MTK_IOCFG_BL_PD_OFF) : 0u;
+                const uint32_t bl80 = h->xport.iocfg_bl
+                    ? mtk_scp_read32(h->xport.iocfg_bl, MTK_IOCFG_BL_PU_OFF) : 0u;
+                const uint32_t blc0 = h->xport.iocfg_bl
+                    ? mtk_scp_read32(h->xport.iocfg_bl, MTK_IOCFG_BL_RSEL_OFF) : 0u;
+                const uint32_t bld0 = h->xport.iocfg_bl
+                    ? mtk_scp_read32(h->xport.iocfg_bl, MTK_IOCFG_BL_SMT_OFF) : 0u;
+                const uint32_t g2 = h->xport.pio
+                    ? ((mtk_scp_read32(h->xport.pio, MTK_PIO_DIN0) >> 2) & 1u) : 0u;
+                IOLog("NativeMtkSensors[DIAG]: a=%u o=%u(%d) g=%u l=%u(%u lux) rep=%u err=%u found=0x%x pub=0x%x all=0x%x m16=0x%x i2c0=%u bl=%x/%x/%x/%x/%x g2=%u pmic=%x/%x/%x/%x\n",
                       native_mtk_sensors_samples[MTK_HID_KIND_ACCEL],
                       native_mtk_sensors_samples[MTK_HID_KIND_ORIENT],
                       native_mtk_sensors_orient,
@@ -890,7 +1041,13 @@ static void scpWorkerThread(void *arg, wait_result_t) {
                       native_mtk_sensors_samples[MTK_HID_KIND_ALS],
                       native_mtk_sensors_last_lux,
                       native_mtk_sensors_reports,
-                      native_mtk_sensors_errors);
+                      native_mtk_sensors_errors,
+                      native_mtk_sensors_found_mask,
+                      native_mtk_sensors_published_mask,
+                      native_mtk_sensors_all_types_mask,
+                      m16, i2c0Lines, bl50, bl60, bl80, blc0, bld0, g2,
+                      h->pmicSnap.swcid, h->pmicSnap.vio18_post,
+                      h->pmicSnap.vio28_post, h->pmicSnap.vldo28_post);
             }
         }
         IOSleep(h->pollMs);

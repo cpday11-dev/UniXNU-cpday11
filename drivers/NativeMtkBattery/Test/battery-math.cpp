@@ -12,11 +12,71 @@
 //   - MT6358 AUXADC & FGADC register-level handshake, timeout bounds, and reset recovery
 
 #include "../MtkBatteryMath.h"
+#include "../MtkBatteryPeerAbi.h"
+#include "../../NativeMtkCharger/MtkChargerHw.h"
+#include "../../NativeMtkTypec/MtkTypecHw.h"
 
 #include <cassert>
 #include <climits>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+
+// Compile-time 1:1 ABI parity checks between MtkBatteryPeerAbi.h and peer headers.
+static_assert(sizeof(MtkBattPeerChargerStatus) == sizeof(MtkChargerStatus),
+              "MtkChargerStatus size drift");
+static_assert(offsetof(MtkBattPeerChargerStatus, vbus_stat) == offsetof(MtkChargerStatus, vbus_stat),
+              "MtkChargerStatus::vbus_stat offset drift");
+static_assert(offsetof(MtkBattPeerChargerStatus, chrg_stat) == offsetof(MtkChargerStatus, chrg_stat),
+              "MtkChargerStatus::chrg_stat offset drift");
+static_assert(offsetof(MtkBattPeerChargerStatus, health) == offsetof(MtkChargerStatus, health),
+              "MtkChargerStatus::health offset drift");
+static_assert(offsetof(MtkBattPeerChargerStatus, online) == offsetof(MtkChargerStatus, online),
+              "MtkChargerStatus::online offset drift");
+static_assert(offsetof(MtkBattPeerChargerStatus, charging_enabled) ==
+                  offsetof(MtkChargerStatus, charging_enabled),
+              "MtkChargerStatus::charging_enabled offset drift");
+static_assert(offsetof(MtkBattPeerChargerStatus, hiz_enabled) ==
+                  offsetof(MtkChargerStatus, hiz_enabled),
+              "MtkChargerStatus::hiz_enabled offset drift");
+static_assert(offsetof(MtkBattPeerChargerStatus, iindpm_ma) == offsetof(MtkChargerStatus, iindpm_ma),
+              "MtkChargerStatus::iindpm_ma offset drift");
+static_assert(offsetof(MtkBattPeerChargerStatus, ichg_ma) == offsetof(MtkChargerStatus, ichg_ma),
+              "MtkChargerStatus::ichg_ma offset drift");
+static_assert(offsetof(MtkBattPeerChargerStatus, vreg_mv) == offsetof(MtkChargerStatus, vreg_mv),
+              "MtkChargerStatus::vreg_mv offset drift");
+static_assert(offsetof(MtkBattPeerChargerStatus, iterm_ma) == offsetof(MtkChargerStatus, iterm_ma),
+              "MtkChargerStatus::iterm_ma offset drift");
+
+static_assert(sizeof(MtkBattPeerTypecState) == sizeof(MtkTypecState),
+              "MtkTypecState size drift");
+static_assert(offsetof(MtkBattPeerTypecState, vbus_present) == offsetof(MtkTypecState, vbus_present),
+              "MtkTypecState::vbus_present offset drift");
+static_assert(offsetof(MtkBattPeerTypecState, pd_state) == offsetof(MtkTypecState, pd_state),
+              "MtkTypecState::pd_state offset drift");
+static_assert(offsetof(MtkBattPeerTypecState, pd_contract_mv) ==
+                  offsetof(MtkTypecState, pd_contract_mv),
+              "MtkTypecState::pd_contract_mv offset drift");
+static_assert(offsetof(MtkBattPeerTypecState, pd_contract_ma) ==
+                  offsetof(MtkTypecState, pd_contract_ma),
+              "MtkTypecState::pd_contract_ma offset drift");
+static_assert(offsetof(MtkBattPeerTypecState, tcpc_reset_count) ==
+                  offsetof(MtkTypecState, tcpc_reset_count),
+              "MtkTypecState::tcpc_reset_count offset drift");
+
+static_assert(MTK_BATT_VBUS_USB_SDP == UPM6922_VBUS_USB_SDP, "VBUS_SDP drift");
+static_assert(MTK_BATT_VBUS_USB_CDP == UPM6922_VBUS_USB_CDP, "VBUS_CDP drift");
+static_assert(MTK_BATT_VBUS_USB_DCP == UPM6922_VBUS_USB_DCP, "VBUS_DCP drift");
+static_assert(MTK_BATT_VBUS_USB_OTG == UPM6922_VBUS_USB_OTG, "VBUS_OTG drift");
+static_assert(MTK_BATT_CHRG_NOT_CHARGING == UPM6922_CHRG_NOT_CHARGING, "CHRG_NOT_CHARGING drift");
+static_assert(MTK_BATT_CHRG_PRECHARGE == UPM6922_CHRG_PRECHARGE, "CHRG_PRECHARGE drift");
+static_assert(MTK_BATT_CHRG_FAST_CHARGE == UPM6922_CHRG_FAST_CHARGE, "CHRG_FAST_CHARGE drift");
+static_assert(MTK_BATT_CHRG_TERM_DONE == UPM6922_CHRG_TERM_DONE, "CHRG_TERM_DONE drift");
+static_assert(MTK_BATT_HEALTH_GOOD == MTK_CHG_HEALTH_GOOD, "HEALTH_GOOD drift");
+static_assert(MTK_BATT_HEALTH_OVERHEAT == MTK_CHG_HEALTH_OVERHEAT, "HEALTH_OVERHEAT drift");
+static_assert(MTK_BATT_HEALTH_COLD == MTK_CHG_HEALTH_COLD, "HEALTH_COLD drift");
+static_assert(MTK_BATT_HEALTH_HOT == MTK_CHG_HEALTH_HOT, "HEALTH_HOT drift");
+static_assert(MTK_BATT_PEER_PD_STATE_SNK_READY == MTK_PD_STATE_SNK_READY, "PD_SNK_READY drift");
 
 namespace {
 
@@ -366,11 +426,41 @@ static void testFilterHysteresisAndStates() {
     assert(snap.soc_pct == 100u);
     assert(snap.fully_charged && !snap.is_charging && snap.external_connected);
 
-    // 7. Weak USB SDP port with net drain (-200 mA): external=true, is_charging=false
-    r.batadc_raw = mvToBatadcRaw(3800u);
-    r.fg_cur_raw = -300; // ~ -217 mA
+    // 7. Weak USB SDP port with net drain (-558 mA, exact Stage 8/9A live repro!):
+    //    VCDT = 537 mV -> external=true, is_charging MUST stay true with valid >=5W
+    //    AdapterDetails and NotChargingReason=0 so iPadOS displays charging state!
+    r.vcdt_raw = mvToVcdtRaw(537u);
+    r.batadc_raw = mvToBatadcRaw(4254u);
+    r.fg_cur_raw = -770; // ~ -558 mA net drain under 11" LCD load
     assert(mtk_batt_filter_update(&f, &r, &snap));
-    assert(snap.external_connected && !snap.is_charging && !snap.fully_charged);
+    assert(snap.external_connected && snap.external_charge_capable);
+    assert(snap.is_charging && !snap.fully_charged);
+    assert(snap.not_charging_reason == 0u);
+    assert(snap.adapter_family == MTK_BATT_ADAPTER_FAMILY_USB_ADAPTER);
+    assert(snap.adapter_voltage_mv == 5000u && snap.adapter_current_ma >= 1000u);
+    assert(snap.adapter_watts >= 5u && snap.adapter_description != nullptr);
+
+    // 7b. VCDT Schmitt hysteresis (250 mV connect / 150 mV disconnect) prevents
+    //     unplug ringing bounce around 200 mV.
+    r.vcdt_raw = mvToVcdtRaw(180u); // inside hysteresis band while connected -> stays connected
+    assert(mtk_batt_filter_update(&f, &r, &snap));
+    assert(snap.external_connected && snap.is_charging);
+
+    r.vcdt_raw = mvToVcdtRaw(140u); // drops below 150 mV -> cleanly disconnected
+    assert(mtk_batt_filter_update(&f, &r, &snap));
+    assert(!snap.external_connected && !snap.is_charging && !snap.external_charge_capable);
+    assert(snap.adapter_family == MTK_BATT_ADAPTER_FAMILY_DISCONNECTED);
+    assert(snap.adapter_watts == 0u && snap.adapter_voltage_mv == 0u &&
+           snap.adapter_current_ma == 0u && snap.adapter_description == nullptr);
+    assert(snap.not_charging_reason == 0u);
+
+    r.vcdt_raw = mvToVcdtRaw(220u); // inside hysteresis band while disconnected -> stays disconnected
+    assert(mtk_batt_filter_update(&f, &r, &snap));
+    assert(!snap.external_connected && !snap.is_charging);
+
+    r.vcdt_raw = mvToVcdtRaw(260u); // rises above 250 mV -> cleanly reconnected
+    assert(mtk_batt_filter_update(&f, &r, &snap));
+    assert(snap.external_connected && snap.is_charging);
 
     // 8. Low battery floor clamps to 1% (never 0% false instant shutdown) with warn & critical
     MtkBatteryFilter fLow;
@@ -437,16 +527,25 @@ static void testHardwareHandshakes() {
     assert(raw == 0x0612u && pmic.last_rqst_written == MTK_PMIC_AUXADC_VCDT_RQST);
     assert(pmic.saw_rqst_clear);
 
-    // Two consecutive AUXADC timeouts trigger RMW reset on 0x0F90 preserving unrelated bits 0x55A0.
+    // Three consecutive AUXADC timeouts trigger RMW reset on 0x0F90 preserving
+    // unrelated bits 0x55A0 (two timeouts must NOT reset, avoiding unplug glitches),
+    // and yielding 1 ms retry polls bound PWRAP read count well below 50.
     pmic.force_adc_timeout = true;
+    const uint32_t readsBefore = pmic.read_count;
     assert(!mtk_pmic_auxadc_read(&ops, &auxSt, MTK_PMIC_AUXADC_BAT_TEMP_REG,
                                  MTK_PMIC_AUXADC_BAT_TEMP_RQST, MTK_PMIC_AUXADC_BAT_TEMP_SAMPLES,
                                  12u, &raw));
-    assert(auxSt.last_timed_out && auxSt.resets == 0u);
+    const uint32_t readsUsed = pmic.read_count - readsBefore;
+    assert(readsUsed <= MTK_PMIC_AUXADC_MAX_POLLS);
+    assert(auxSt.last_timed_out && auxSt.consecutive_timeouts == 1u && auxSt.resets == 0u);
     assert(!mtk_pmic_auxadc_read(&ops, &auxSt, MTK_PMIC_AUXADC_BAT_TEMP_REG,
                                  MTK_PMIC_AUXADC_BAT_TEMP_RQST, MTK_PMIC_AUXADC_BAT_TEMP_SAMPLES,
                                  12u, &raw));
-    assert(auxSt.resets == 1u);
+    assert(auxSt.consecutive_timeouts == 2u && auxSt.resets == 0u);
+    assert(!mtk_pmic_auxadc_read(&ops, &auxSt, MTK_PMIC_AUXADC_BAT_TEMP_REG,
+                                 MTK_PMIC_AUXADC_BAT_TEMP_RQST, MTK_PMIC_AUXADC_BAT_TEMP_SAMPLES,
+                                 12u, &raw));
+    assert(auxSt.resets == 1u && auxSt.consecutive_timeouts == 0u);
     assert(pmic.hk_reset_asserts == 1u && pmic.hk_reset_deasserts == 1u);
     assert(pmic.regs[MTK_PMIC_HK_TOP_RST_CON0] == 0x55A0u);
     pmic.force_adc_timeout = false;
@@ -470,6 +569,91 @@ static void testHardwareHandshakes() {
     pmic.force_fg_set_timeout = false;
 }
 
+static void testChargerHintAndAdapterClassification() {
+    MtkBatteryFilter f;
+    mtk_batt_filter_init(&f);
+    MtkBatterySnapshot snap = {};
+
+    // 1. UPM6922 DCP 5V/2A FAST_CHARGE with negative cell current spike (-400 mA)
+    MtkBatteryRawSample r = {};
+    r.batadc_valid = true;
+    r.batadc_raw = mvToBatadcRaw(4050u);
+    r.vcdt_valid = true;
+    r.vcdt_raw = mvToVcdtRaw(10u); // even if VCDT lags, UPM6922 online is authoritative
+    r.fg_valid = true;
+    r.fg_cur_raw = -550; // ~ -398 mA momentary spike
+    r.charger.valid = true;
+    r.charger.online = true;
+    r.charger.charging_enabled = true;
+    r.charger.hiz_enabled = false;
+    r.charger.vbus_stat = MTK_BATT_VBUS_USB_DCP;
+    r.charger.chrg_stat = MTK_BATT_CHRG_FAST_CHARGE;
+    r.charger.health = MTK_BATT_HEALTH_GOOD;
+    r.charger.iindpm_ma = 2000u;
+    r.charger.ichg_ma = 1980u;
+    r.charger.vreg_mv = 4400u;
+    assert(mtk_batt_filter_update(&f, &r, &snap));
+    assert(snap.charger_hint_used && snap.external_connected && snap.external_charge_capable);
+    assert(snap.is_charging && !snap.fully_charged && snap.not_charging_reason == 0u);
+    assert(snap.adapter_family == MTK_BATT_ADAPTER_FAMILY_USB_DCP);
+    assert(snap.adapter_voltage_mv == 5000u && snap.adapter_current_ma == 2000u);
+    assert(snap.adapter_watts == 10u);
+    assert(snap.charging_current_ma == 1980u && snap.charging_voltage_mv == 4400u);
+    assert(std::strcmp(snap.adapter_description, "usb charger") == 0);
+
+    // 2. Coalesced UI change detector: minor mV/mA jitter returns false, SoC/cable edge returns true
+    MtkBatterySnapshot prev = snap;
+    r.batadc_raw = mvToBatadcRaw(4055u);
+    r.fg_cur_raw = -520;
+    assert(mtk_batt_filter_update(&f, &r, &snap));
+    assert(!mtk_batt_snapshot_ui_changed(&prev, &snap));
+
+    // 3. UPM7610 USB-PD 9V/2A contract upgrades AdapterDetails to 18W USBCPD
+    r.charger.pd_active = true;
+    r.charger.pd_mv = 9000u;
+    r.charger.pd_ma = 2000u;
+    assert(mtk_batt_filter_update(&f, &r, &snap));
+    assert(mtk_batt_snapshot_ui_changed(&prev, &snap));
+    assert(snap.adapter_family == MTK_BATT_ADAPTER_FAMILY_USBC_PD);
+    assert(snap.adapter_voltage_mv == 9000u && snap.adapter_current_ma == 2000u);
+    assert(snap.adapter_watts == 18u);
+    assert(std::strcmp(snap.adapter_description, "pd charger") == 0);
+
+    // 4. UPM6922 USB SDP (500 mA IINDPM) clamps advertised adapter to >=5W / 1000mA
+    //    so iPadOS displays charging instead of suppressing the bolt as "Not Charging"
+    r.charger.pd_active = false;
+    r.charger.vbus_stat = MTK_BATT_VBUS_USB_SDP;
+    r.charger.iindpm_ma = 500u;
+    assert(mtk_batt_filter_update(&f, &r, &snap));
+    assert(snap.is_charging && snap.not_charging_reason == 0u);
+    assert(snap.adapter_family == MTK_BATT_ADAPTER_FAMILY_USB_HOST);
+    assert(snap.adapter_current_ma == 1000u && snap.adapter_watts == 5u);
+    assert(std::strcmp(snap.adapter_description, "usb host") == 0);
+
+    // 5. UPM6922 TERM_DONE at 4360 mV reports fully_charged=true, is_charging=false, ncr=0
+    r.batadc_raw = mvToBatadcRaw(4360u);
+    r.fg_cur_raw = 100;
+    r.charger.chrg_stat = MTK_BATT_CHRG_TERM_DONE;
+    assert(mtk_batt_filter_update(&f, &r, &snap));
+    assert(snap.external_connected && snap.fully_charged && !snap.is_charging);
+    assert(snap.not_charging_reason == 0u);
+
+    // 6. Thermal fault (OVERHEAT) blocks charging with NotChargingReason=2
+    r.batadc_raw = mvToBatadcRaw(4000u);
+    r.charger.chrg_stat = MTK_BATT_CHRG_NOT_CHARGING;
+    r.charger.health = MTK_BATT_HEALTH_OVERHEAT;
+    assert(mtk_batt_filter_update(&f, &r, &snap));
+    assert(snap.external_connected && !snap.external_charge_capable && !snap.is_charging);
+    assert(snap.not_charging_reason == 2u);
+
+    // 7. OTG boost mode must NEVER report external AC connected
+    r.charger.health = MTK_BATT_HEALTH_GOOD;
+    r.charger.online = true;
+    r.charger.vbus_stat = MTK_BATT_VBUS_USB_OTG;
+    assert(mtk_batt_filter_update(&f, &r, &snap));
+    assert(!snap.external_connected && !snap.is_charging && snap.adapter_watts == 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -478,6 +662,7 @@ int main() {
     testFgadcAndOcvTable();
     testFilterHysteresisAndStates();
     testHardwareHandshakes();
+    testChargerHintAndAdapterClassification();
     std::printf("battery-math: all tests passed\n");
     return 0;
 }

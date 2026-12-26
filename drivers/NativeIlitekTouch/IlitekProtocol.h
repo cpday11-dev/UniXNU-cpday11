@@ -49,6 +49,28 @@ static const uint16_t kIlitekHidLogicalMax = 32767u;  // 0x7FFF normalized axis
 static const uint8_t kIlitekHidReportId = 0x01u;
 static const uint8_t kIlitekHidButtonReportId = 0x02u;
 
+// Consumer Control Report ID 2 button bit positions.
+static const uint8_t kIlitekBtnHomeBit    = 1u << 0;  // 0x0C:0x40 Menu/Home (GPIO43 Action Key)
+static const uint8_t kIlitekBtnPowerBit   = 1u << 1;  // 0x0C:0x30 Power (MT6358 TOPSTATUS b1)
+static const uint8_t kIlitekBtnVolUpBit   = 1u << 2;  // 0x0C:0xE9 Vol+ (KP_MEM1 b0)
+static const uint8_t kIlitekBtnVolDownBit = 1u << 3;  // 0x0C:0xEA Vol- (MT6358 TOPSTATUS b3)
+static const uint8_t kIlitekBtnAllMask    = 0x0Fu;
+
+// Default timings for single-key long-press Power -> Slide-to-Power-Off chord on
+// iPadOS 17 (21H461) under home-button-type=2 (verified against SpringBoard.framework):
+//   - SBLockHardwareButton longPressTimeInterval = 0.4 s (singlePress fails > 0.4 s)
+//   - SBLockHardwareButtonActions::performLongPressActions sends homeButtonType==2
+//     unconditionally to Siri (silent no-op when Siri is unconfigured)
+//   - SBCombinationHardwareButton ("LockVolumeButtons-Shutdown") triggers
+//     presentPowerDownTransientOverlay on simultaneous Power+VolDown (or Power+VolUp)
+//     held >= 1.1 s (maximumClickFormationDuration = 0.4 s, minimumPressDuration = 1.1 s).
+static const uint32_t kIlitekPowerLongDefaultTriggerMs = 850u;   // > 400 ms Siri/singlePress cutoff
+static const uint32_t kIlitekPowerLongMinTriggerMs     = 500u;
+static const uint32_t kIlitekPowerLongMaxTriggerMs     = 3000u;
+static const uint32_t kIlitekPowerLongGapMs            = 60u;    // clean release gap before chord
+static const uint32_t kIlitekPowerLongChordHoldMs      = 1250u;  // > 1100 ms Shutdown minimumPressDuration
+static const uint8_t  kIlitekBtnInvalidFailSafeTicks   = 16u;    // ~192 ms dead-source fail-safe release
+
 // Per-finger flags in IlitekHidSlot.flags (Report ID 1).
 // Touch Valid (0x47) MUST be 1 for every active or lifting finger so
 // IOHIDEventDriver never downgrades a contact to a palm/hand.
@@ -124,15 +146,23 @@ typedef struct IlitekContactTracker {
     uint32_t consecutiveErrors;
 } IlitekContactTracker;
 
-// Hardware button debouncer with boot stuck-low guard:
-// A button bit only arms once observed released (0) so a floating/unmapped pin
-// stuck low at boot never emits phantom presses. Requires 2 consecutive matching
-// samples (16 ms @ 8 ms poll) before updating reportedMask.
+// Hardware button debouncer with boot stuck-low guard, independent per-bit
+// debounce, and transient PMIC/pwrap dropout immunity:
+//   - A button bit only arms once observed released (0) with valid=1 so a
+//     floating/unmapped pin stuck low at boot never emits phantom presses.
+//   - Each of the 4 buttons debounces independently (2 consecutive matching
+//     valid samples = 24 ms @ 12 ms poll) so bounce on one key never disturbs
+//     another held key (e.g. pressing Volume while holding Power).
+//   - If a hardware source transiently returns valid=0 (e.g. a PWRAP retry),
+//     the debouncer preserves the button's last reported state for up to
+//     kIlitekBtnInvalidFailSafeTicks (~192 ms) instead of injecting a phantom
+//     release mid-hold, and only fail-safe releases if the source stays dead.
 typedef struct IlitekButtonDebouncer {
     uint8_t armedMask;
     uint8_t candidateMask;
     uint8_t reportedMask;
-    uint8_t stableCount;
+    uint8_t stableCount[4];
+    uint8_t invalidCount[4];
 } IlitekButtonDebouncer;
 
 static inline void ilitek_button_debouncer_reset(IlitekButtonDebouncer *db) {
@@ -146,22 +176,200 @@ static inline int ilitek_button_debouncer_update(IlitekButtonDebouncer *db,
     if (!db || !outReport) {
         return 0;
     }
-    const uint8_t known = (uint8_t)(validMask & 0x0Fu);
-    const uint8_t released = (uint8_t)(known & (uint8_t)(~rawPressed));
-    db->armedMask |= released;
-    const uint8_t filtered = (uint8_t)(rawPressed & known & db->armedMask);
-    if (filtered == db->candidateMask) {
-        if (db->stableCount < 2u) {
-            db->stableCount++;
+    const uint8_t known = (uint8_t)(validMask & kIlitekBtnAllMask);
+    uint8_t nextReported = db->reportedMask;
+    for (unsigned b = 0u; b < 4u; ++b) {
+        const uint8_t bit = (uint8_t)(1u << b);
+        uint8_t desired = (db->reportedMask & bit) ? 1u : 0u;
+        if (known & bit) {
+            db->invalidCount[b] = 0u;
+            if ((rawPressed & bit) == 0u) {
+                db->armedMask |= bit;
+            }
+            desired = ((rawPressed & bit) && (db->armedMask & bit)) ? 1u : 0u;
+        } else {
+            if (db->invalidCount[b] < 255u) {
+                db->invalidCount[b]++;
+            }
+            if (db->invalidCount[b] >= kIlitekBtnInvalidFailSafeTicks) {
+                desired = 0u;
+            } else {
+                // Transient unreadable tick: hold current state and reset bounce count.
+                db->stableCount[b] = 0u;
+                continue;
+            }
         }
-    } else {
-        db->candidateMask = filtered;
-        db->stableCount = 1u;
+        const uint8_t cand = (db->candidateMask & bit) ? 1u : 0u;
+        if (desired == cand) {
+            if (db->stableCount[b] < 2u) {
+                db->stableCount[b]++;
+            }
+        } else {
+            if (desired) {
+                db->candidateMask |= bit;
+            } else {
+                db->candidateMask = (uint8_t)(db->candidateMask & (uint8_t)(~bit));
+            }
+            db->stableCount[b] = 1u;
+        }
+        if (db->stableCount[b] >= 2u) {
+            if (desired) {
+                nextReported |= bit;
+            } else {
+                nextReported = (uint8_t)(nextReported & (uint8_t)(~bit));
+            }
+        }
     }
-    if (db->stableCount >= 2u && db->candidateMask != db->reportedMask) {
-        db->reportedMask = db->candidateMask;
+    if (nextReported != db->reportedMask) {
+        db->reportedMask = nextReported;
         outReport->reportId = kIlitekHidButtonReportId;
         outReport->buttons = db->reportedMask;
+        return 1;
+    }
+    return 0;
+}
+
+// Single-key long-press Power -> Slide-to-Power-Off chord synthesizer for
+// iPadOS 17 (21H461) under home-button-type=2:
+//   - Normal short Power taps (< triggerMs) pass through with zero latency.
+//   - Native Power+VolUp / Power+VolDown chords (screenshots and native 1.1 s
+//     Slide-to-Power-Off) immediately latch `blocked=1` until Power release so
+//     they pass through 100% untouched.
+//   - Holding ONLY Power continuously for `triggerMs` (default 850 ms, strictly
+//     past SBLockHardwareButton's 400 ms longPress/singlePress cutoff so release
+//     never locks the screen) emits a 60 ms release gap followed by a 1250 ms
+//     simultaneous Power|VolDown (0x0A) hold, satisfying 21H461 SpringBoard's
+//     LockVolumeButtons-Shutdown (minimumPressDuration=1.1 s, formation<=0.4 s)
+//     to present "Slide to Power Off" without accidental screenshots or volume steps.
+typedef enum IlitekPowerLongState {
+    kIlitekPwrLongIdle    = 0,
+    kIlitekPwrLongHolding = 1,
+    kIlitekPwrLongGap     = 2,
+    kIlitekPwrLongChord   = 3,
+    kIlitekPwrLongDone    = 4,
+} IlitekPowerLongState;
+
+typedef struct IlitekPowerLongChord {
+    uint32_t triggerMs;
+    uint32_t gapMs;
+    uint32_t chordHoldMs;
+    uint8_t state;
+    uint8_t blocked;
+    uint8_t outputMask;
+    uint8_t reserved;
+    uint64_t stateStartUs;
+    uint32_t triggerCount;
+} IlitekPowerLongChord;
+
+static inline void ilitek_power_long_init(IlitekPowerLongChord *plc, uint32_t triggerMs) {
+    memset(plc, 0, sizeof(*plc));
+    plc->triggerMs = triggerMs;
+    plc->gapMs = kIlitekPowerLongGapMs;
+    plc->chordHoldMs = kIlitekPowerLongChordHoldMs;
+}
+
+static inline int ilitek_power_long_update(IlitekPowerLongChord *plc,
+                                           uint8_t physicalMask,
+                                           uint64_t nowUs,
+                                           IlitekHidButtonReport *outReport) {
+    if (!plc || !outReport) {
+        return 0;
+    }
+    const uint8_t phys = (uint8_t)(physicalMask & kIlitekBtnAllMask);
+    const uint8_t pwrDown = (phys & kIlitekBtnPowerBit) ? 1u : 0u;
+    const uint8_t otherMask = (uint8_t)(phys & (uint8_t)(~kIlitekBtnPowerBit & kIlitekBtnAllMask));
+    const uint64_t elapsedUs = (nowUs >= plc->stateStartUs) ? (nowUs - plc->stateStartUs) : 0ULL;
+    uint8_t nextMask = phys;
+
+    if (plc->triggerMs == 0u) {
+        plc->state = (uint8_t)kIlitekPwrLongIdle;
+        plc->blocked = 0u;
+        nextMask = phys;
+    } else {
+        switch (plc->state) {
+        case kIlitekPwrLongIdle:
+            if (!pwrDown) {
+                plc->blocked = 0u;
+                nextMask = phys;
+            } else if (otherMask != 0u || plc->blocked != 0u) {
+                plc->blocked = 1u;
+                nextMask = phys;
+            } else {
+                plc->state = (uint8_t)kIlitekPwrLongHolding;
+                plc->stateStartUs = nowUs;
+                nextMask = phys;
+            }
+            break;
+
+        case kIlitekPwrLongHolding:
+            if (!pwrDown) {
+                plc->state = (uint8_t)kIlitekPwrLongIdle;
+                plc->blocked = 0u;
+                nextMask = phys;
+            } else if (otherMask != 0u) {
+                plc->state = (uint8_t)kIlitekPwrLongIdle;
+                plc->blocked = 1u;
+                nextMask = phys;
+            } else if (elapsedUs >= (uint64_t)plc->triggerMs * 1000ULL) {
+                plc->state = (uint8_t)kIlitekPwrLongGap;
+                plc->stateStartUs = nowUs;
+                nextMask = 0u;
+            } else {
+                nextMask = phys;
+            }
+            break;
+
+        case kIlitekPwrLongGap:
+            if (!pwrDown) {
+                plc->state = (uint8_t)kIlitekPwrLongIdle;
+                plc->blocked = 0u;
+                nextMask = phys;
+            } else if (otherMask != 0u) {
+                plc->state = (uint8_t)kIlitekPwrLongIdle;
+                plc->blocked = 1u;
+                nextMask = phys;
+            } else if (elapsedUs >= (uint64_t)plc->gapMs * 1000ULL) {
+                plc->state = (uint8_t)kIlitekPwrLongChord;
+                plc->stateStartUs = nowUs;
+                plc->triggerCount++;
+                nextMask = (uint8_t)(kIlitekBtnPowerBit | kIlitekBtnVolDownBit);
+            } else {
+                nextMask = 0u;
+            }
+            break;
+
+        case kIlitekPwrLongChord:
+            if (elapsedUs < (uint64_t)plc->chordHoldMs * 1000ULL) {
+                // Keep Power|VolDown latched past 1.1 s even if user releases Power
+                // mid-chord, preventing accidental iPad screenshot on early release.
+                nextMask = (uint8_t)(kIlitekBtnPowerBit | kIlitekBtnVolDownBit);
+            } else if (pwrDown) {
+                plc->state = (uint8_t)kIlitekPwrLongDone;
+                nextMask = otherMask;
+            } else {
+                plc->state = (uint8_t)kIlitekPwrLongIdle;
+                plc->blocked = 0u;
+                nextMask = phys;
+            }
+            break;
+
+        case kIlitekPwrLongDone:
+        default:
+            if (!pwrDown) {
+                plc->state = (uint8_t)kIlitekPwrLongIdle;
+                plc->blocked = 0u;
+                nextMask = phys;
+            } else {
+                nextMask = otherMask;
+            }
+            break;
+        }
+    }
+
+    if (nextMask != plc->outputMask) {
+        plc->outputMask = nextMask;
+        outReport->reportId = kIlitekHidButtonReportId;
+        outReport->buttons = nextMask;
         return 1;
     }
     return 0;

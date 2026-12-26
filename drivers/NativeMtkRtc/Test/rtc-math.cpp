@@ -162,12 +162,44 @@ void testLeapYearsAndInvalidGuards() {
     expect(!mtk_rtc_unix_to_regs(0ULL, nullptr), "null out_regs rejected");
 }
 
+void testDowAndLegacy1900EpochCompat() {
+    // 1970-01-01 = Thursday (5 in 1=Sun..7=Sat)
+    expect(mtk_rtc_unix_to_dow(0ULL) == 5u, "1970-01-01 is Thursday (5)");
+    // 2026-12-26 16:00:00Z = Saturday (7)
+    expect(mtk_rtc_unix_to_dow(1798300800ULL) == 7u, "2026-12-26 is Saturday (7)");
+    // 2026-12-27 00:00:00Z = Sunday (1)
+    expect(mtk_rtc_unix_to_dow(1798329600ULL) == 1u, "2026-12-27 is Sunday (1)");
+
+    // Standard 1968-epoch read (2026-12-26 -> raw_yea = 58)
+    MtkRtcRawRegs r1968 = {0, 0, 16, 26, 12, 58};
+    MtkRtcCalendar cal = {};
+    uint64_t sec = 0ULL;
+    bool legacy = true;
+    expect(mtk_rtc_regs_to_unix_smart(&r1968, &sec, &cal, &legacy), "smart decode 1968 epoch");
+    expect(!legacy && cal.year == 2026u && sec == 1798300800ULL, "1968 epoch exact match");
+
+    // Legacy unpatched Linux 1900-epoch read (2026-12-26 -> raw_yea = 126, NOT 2094!)
+    MtkRtcRawRegs r1900 = {0, 0, 16, 26, 12, 126};
+    expect(mtk_rtc_regs_to_unix_smart(&r1900, &sec, &cal, &legacy), "smart decode legacy 1900 epoch");
+    expect(legacy && cal.year == 2026u && sec == 1798300800ULL, "1900-compat recovers 2026 instead of 2094");
+
+    // 2024-02-29 leap day in 1900-compat (raw_yea = 124)
+    MtkRtcRawRegs r1900leap = {30, 15, 6, 29, 2, 124};
+    expect(mtk_rtc_regs_to_unix_smart(&r1900leap, &sec, &cal, &legacy), "1900-compat 2024 leap day");
+    expect(legacy && cal.year == 2024u && sec == 1709187330ULL, "1900-compat leap day exact match");
+
+    // Non-leap 2026-02-29 in 1900-compat (raw_yea = 126) must still be rejected
+    MtkRtcRawRegs r1900bad = {0, 0, 0, 29, 2, 126};
+    expect(!mtk_rtc_regs_to_unix_smart(&r1900bad, &sec, &cal, &legacy), "1900-compat rejects invalid Feb 29");
+}
+
 }  // namespace
 
 int main() {
     testKnownVectors();
     testExhaustive1970To2095();
     testLeapYearsAndInvalidGuards();
-    std::printf("PASS: rtc-math (46,021 days 1970..2095 + leap/range/mask/invalid guards)\n");
+    testDowAndLegacy1900EpochCompat();
+    std::printf("PASS: rtc-math (46,021 days 1970..2095 + DOW + 1900-compat + leap/range/mask/invalid guards)\n");
     return 0;
 }

@@ -584,10 +584,20 @@ class NativeMtkUfs : public IOService {
   uint32_t hwMajor = 2;
   bool utpReady = false;
   bool readRecoveryEnabled = false;
+  bool writeRecoveryEnabled = false;
   bool lastReadTransportFailure = false;
+  bool lastWriteTransportFailure = false;
+  bool lastSyncTransportFailure = false;
   unsigned readRecoveryAttempts = 0;
+  unsigned writeRecoveryAttempts = 0;
+  bool recoverTransport(const char *op, bool enabled, unsigned *attempts,
+                        bool transportFailed);
   bool recoverReadTransport();
+  bool recoverWriteTransport();
+  bool recoverSyncTransport();
   bool readDeviceBlocksRecovering(uint64_t lba, uint32_t blocks, void *out);
+  bool writeDeviceBlocksRecovering(uint64_t lba, uint32_t blocks, const void *in);
+  bool syncDeviceCacheRecovering();
   bool online = false;
   uint8_t lastScsiSenseKey = 0xFF;
   bool installBlockMediaDispatch();
@@ -2296,18 +2306,19 @@ bool NativeMtkUfs::readDeviceBlocksRecovering(uint64_t lba, uint32_t blocks, voi
       }, [this]() { return recoverReadTransport(); });
 }
 
-// Called only for a failed READ while the shared transport gate is held.
+// Called only for a failed READ/WRITE/SYNC while the shared transport gate is held.
 // HelioDarwin 0186 motivates bounded retries; this port requires a completed
 // HCE reset, link/NOP and unchanged LU geometry before any descriptor reuse.
-// Never invoke resetDeviceAndHost(), WRITE_ATTR or WRITE(10) from this path.
-bool NativeMtkUfs::recoverReadTransport()
+// Never invoke resetDeviceAndHost() or WRITE_ATTR from this path.
+bool NativeMtkUfs::recoverTransport(const char *op, bool enabled,
+                                    unsigned *attempts, bool transportFailed)
 {
-  if (secondaryWindow || !readRecoveryEnabled || readRecoveryAttempts >= 4 ||
-      !lastReadTransportFailure || !deviceCapacityBlocks) return false;
-  ++readRecoveryAttempts;
+  if (secondaryWindow || !enabled || !attempts || *attempts >= 4 ||
+      !transportFailed || !deviceCapacityBlocks) return false;
+  ++(*attempts);
   utpReady = false;
-  kprintf("CPDAY11-UFS recover-read attempt=%u HCE=%x DBR=%x\n",
-          readRecoveryAttempts, readUfs(kHce), readUfs(kUtrlDoorbell));
+  kprintf("CPDAY11-UFS recover-%s attempt=%u HCE=%x DBR=%x\n",
+          op, *attempts, readUfs(kHce), readUfs(kUtrlDoorbell));
   writeUfs(kUtrlRunStop, 0);
   writeUfs(kUtmrRunStop, 0);
   dmaBarrier();
@@ -2338,8 +2349,26 @@ bool NativeMtkUfs::recoverReadTransport()
     kprintf("CPDAY11-UFS recovery refused: LU identity/geometry changed\n");
     return false;
   }
-  kprintf("CPDAY11-UFS read transport restored; retry original READ once\n");
+  kprintf("CPDAY11-UFS %s transport restored; retry original %s once\n", op, op);
   return true;
+}
+
+bool NativeMtkUfs::recoverReadTransport()
+{
+  return recoverTransport("read", readRecoveryEnabled, &readRecoveryAttempts,
+                          lastReadTransportFailure);
+}
+
+bool NativeMtkUfs::recoverWriteTransport()
+{
+  return recoverTransport("write", writeRecoveryEnabled, &writeRecoveryAttempts,
+                          lastWriteTransportFailure);
+}
+
+bool NativeMtkUfs::recoverSyncTransport()
+{
+  return recoverTransport("sync", writeRecoveryEnabled, &writeRecoveryAttempts,
+                          lastSyncTransportFailure);
 }
 
 bool NativeMtkUfs::readDeviceBlocksLocked(uint64_t lba, uint32_t blocks, void *out)
@@ -2459,13 +2488,28 @@ bool NativeMtkUfs::readDeviceBlocksLocked(uint64_t lba, uint32_t blocks, void *o
 // turn into a stream of sense errors.
 bool NativeMtkUfs::writeDeviceBlocks(uint64_t lba, uint32_t blocks, const void *in)
 {
+  if (secondaryWindow && gBlockMedia && gBlockMedia != this) {
+    return gBlockMedia->writeDeviceBlocks(lba, blocks, in);
+  }
   if (!gUtpGate) {
-    return writeDeviceBlocksLocked(lba, blocks, in);
+    return writeDeviceBlocksRecovering(lba, blocks, in);
   }
   utpGateLockTracked();
-  const bool ok = writeDeviceBlocksLocked(lba, blocks, in);
+  const bool ok = writeDeviceBlocksRecovering(lba, blocks, in);
   utpGateUnlockTracked();
   return ok;
+}
+
+bool NativeMtkUfs::writeDeviceBlocksRecovering(uint64_t lba, uint32_t blocks, const void *in)
+{
+  return native_mtkufs::readWithRecovery(writeRecoveryEnabled,
+      [this, lba, blocks, in]() {
+        if (writeDeviceBlocksLocked(lba, blocks, in))
+          return native_mtkufs::ReadResult::success;
+        if (lastWriteTransportFailure) return native_mtkufs::ReadResult::transport;
+        if (lastScsiSenseKey == 0x06) return native_mtkufs::ReadResult::unitAttention;
+        return native_mtkufs::ReadResult::failure;
+      }, [this]() { return recoverWriteTransport(); });
 }
 
 // The log window is the only caller, and it is the only writer this driver
@@ -2490,6 +2534,7 @@ bool NativeMtkUfs::logWriteBlocks(uint64_t lba, uint32_t blocks, const void *in)
 bool NativeMtkUfs::writeDeviceBlocksLocked(uint64_t lba, uint32_t blocks, const void *in)
 {
   lastScsiSenseKey = 0xFF;
+  lastWriteTransportFailure = false;
   if (!utpReady || !deviceBlockSize || !in || blocks == 0 || blocks > 0xFFFFU) {
     return false;
   }
@@ -2547,9 +2592,11 @@ bool NativeMtkUfs::writeDeviceBlocksLocked(uint64_t lba, uint32_t blocks, const 
 
   uint32_t ocs = kOcsInvalid;
   if (!runUtp(tag, utpCommandType(false), kUtpHostToDevice, bytes, 5000, &ocs)) {
+    lastWriteTransportFailure = true;
     return false;
   }
   if (ocs != 0) {
+    lastWriteTransportFailure = true;
     native_mtkufs_utp_errors = native_mtkufs_utp_errors + 1;
     native_mtkufs_write_errors = native_mtkufs_write_errors + 1;
     kprintf("NativeMtkUfs: WRITE(10) lba=%llu blocks=%u OCS=0x%x\n",
@@ -2601,17 +2648,34 @@ bool NativeMtkUfs::writeDeviceBlocksLocked(uint64_t lba, uint32_t blocks, const 
 // still in the device's write cache.
 bool NativeMtkUfs::syncDeviceCache()
 {
+  if (secondaryWindow && gBlockMedia && gBlockMedia != this) {
+    return gBlockMedia->syncDeviceCache();
+  }
   if (!gUtpGate) {
-    return syncDeviceCacheLocked();
+    return syncDeviceCacheRecovering();
   }
   utpGateLockTracked();
-  const bool ok = syncDeviceCacheLocked();
+  const bool ok = syncDeviceCacheRecovering();
   utpGateUnlockTracked();
   return ok;
 }
 
+bool NativeMtkUfs::syncDeviceCacheRecovering()
+{
+  return native_mtkufs::readWithRecovery(writeRecoveryEnabled,
+      [this]() {
+        if (syncDeviceCacheLocked())
+          return native_mtkufs::ReadResult::success;
+        if (lastSyncTransportFailure) return native_mtkufs::ReadResult::transport;
+        if (lastScsiSenseKey == 0x06) return native_mtkufs::ReadResult::unitAttention;
+        return native_mtkufs::ReadResult::failure;
+      }, [this]() { return recoverSyncTransport(); });
+}
+
 bool NativeMtkUfs::syncDeviceCacheLocked()
 {
+  lastScsiSenseKey = 0xFF;
+  lastSyncTransportFailure = false;
   if (!utpReady) {
     return false;
   }
@@ -2630,16 +2694,44 @@ bool NativeMtkUfs::syncDeviceCacheLocked()
 
   uint32_t ocs = kOcsInvalid;
   if (!runUtp(tag, utpCommandType(false), kUtpNoData, 0, 5000, &ocs)) {
+    lastSyncTransportFailure = true;
     return false;
   }
   if (ocs != 0) {
+    lastSyncTransportFailure = true;
+    native_mtkufs_utp_errors = native_mtkufs_utp_errors + 1;
     kprintf("NativeMtkUfs: SYNCHRONIZE CACHE OCS=0x%x\n", ocs);
     return false;
   }
   const uint8_t *response = ucd + kUpiuResponseOffset;
-  if (response[6] != 0 || response[7] != 0) {
-    kprintf("NativeMtkUfs: SYNCHRONIZE CACHE response=0x%02x scsi=0x%02x\n",
-            response[6], response[7]);
+  if (response[0] != 0x21 || response[2] != kUserLun || response[3] != tag) {
+    kprintf("NativeMtkUfs: SYNCHRONIZE CACHE response identity mismatch type=%02x lun=%u tag=%u\n",
+            response[0], response[2], response[3]);
+    return false;
+  }
+  const uint32_t responseCode = response[6];
+  const uint32_t scsiStatus = response[7];
+  if (responseCode != 0 || scsiStatus != 0) {
+    native_mtkufs_utp_errors = native_mtkufs_utp_errors + 1;
+    const uint32_t senseLength = getBe16(response + 32);
+    uint8_t key = 0xFF, asc = 0xFF, ascq = 0xFF;
+    if (senseLength >= 4 && senseLength <= 18) {
+      const uint8_t *sense = response + 34;
+      const uint8_t code = sense[0] & 0x7FU;
+      if ((code == 0x70 || code == 0x71) && senseLength >= 14) {
+        key = sense[2] & 0xFU;
+        asc = sense[12];
+        ascq = sense[13];
+      } else if (code == 0x72 || code == 0x73) {
+        key = sense[1] & 0xFU;
+        asc = sense[2];
+        ascq = sense[3];
+      }
+      lastScsiSenseKey = key;
+    }
+    kprintf("NativeMtkUfs: SYNCHRONIZE CACHE response=0x%02x scsi=0x%02x "
+            "sense key=%02x ASC=%02x ASCQ=%02x\n",
+            responseCode, scsiStatus, key, asc, ascq);
     return false;
   }
   native_mtkufs_syncs = native_mtkufs_syncs + 1;
@@ -3810,6 +3902,9 @@ bool NativeMtkUfs::start(IOService *provider)
   unsigned recoverReads = 1;
   PE_parse_boot_argn("mtkufs-read-recover", &recoverReads, sizeof(recoverReads));
   readRecoveryEnabled = recoverReads != 0;
+  unsigned recoverWrites = recoverReads;
+  PE_parse_boot_argn("mtkufs-write-recover", &recoverWrites, sizeof(recoverWrites));
+  writeRecoveryEnabled = recoverWrites != 0;
   if (!IOService::start(provider)) {
     return false;
   }

@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -27,6 +28,11 @@ SPU_CLIENT_SLOTS = 186
 # Owned NativeMtkSpuClient vtable slots (verified against 21H461 __ZTV12IOUserClient):
 #   0/1 dtors, 7 getMetaClass, 168 externalMethod, 172 clientClose
 EXPECTED_SPU_OWNED_SLOTS = [0, 1, 7, 168, 172]
+EXPECTED_WEAK_PWRAP_SYMS = (
+    '_mtk_pwrap_available',
+    '_mtk_pwrap_read16',
+    '_mtk_pwrap_write16',
+)
 
 
 def parse_macho64(data):
@@ -89,7 +95,7 @@ def find_tool(explicit, candidates):
     raise FileNotFoundError(f'required tool not found among {candidates}')
 
 
-def compile_command(record, source, destination, tree):
+def compile_command(record, source, destination, tree, is_c=False):
     arguments = record['arguments']
     command = []
     skip_value = {'-o', '-MF', '-MT', '-MQ', '-MJ', '-dependency-file', '-serialize-diagnostics'}
@@ -113,15 +119,19 @@ def compile_command(record, source, destination, tree):
         raise ValueError('recipe file is not present in compiler arguments')
     command += [
         '-o', str(destination),
+        '-mgeneral-regs-only',
         '-Wall', '-Wextra', '-Werror',
         '-Wno-unknown-warning-option', '-Wno-missing-field-initializers',
         '-Wno-macro-redefined', '-Wno-unused-parameter', '-Wno-c99-designator',
         '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
         '-Wno-unnecessary-virtual-specifier',
         '-I', str(source.parent),
-        '-I', str(REPO / 'drivers/NativeIlitekTouch'),
-        '-I', str(tree / '.cache/xnu-work/osfmk'),
     ]
+    if not is_c:
+        command += [
+            '-I', str(REPO / 'drivers/NativeIlitekTouch'),
+            '-I', str(tree / '.cache/xnu-work/osfmk'),
+        ]
     return command
 
 
@@ -176,6 +186,39 @@ def collect_defined_symbols(nm_tool, path):
     return syms
 
 
+def audit_weak_pwrap_stubs(nm_tool, stubs_obj):
+    out = subprocess.check_output([nm_tool, '-m', '-g', str(stubs_obj)], text=True)
+    weak_defs = {ln.split()[-1] for ln in out.splitlines() if 'weak external' in ln}
+    missing = sorted(set(EXPECTED_WEAK_PWRAP_SYMS) - weak_defs)
+    if missing:
+        raise SystemExit(f'Missing weak external definitions in {stubs_obj.name}: {missing}')
+    return sorted(weak_defs)
+
+
+def audit_no_fp(objdump_tool, obj_path):
+    out = subprocess.check_output([objdump_tool, '-d', str(obj_path)], text=True)
+    insn_re = re.compile(r'^\s*[0-9a-f]+:\s+[0-9a-f]{8}\s+(\S+)(.*)$')
+    fp_reg_re = re.compile(r'\b[vqdshb]([0-9]|[12][0-9]|3[01])\b')
+    fp_mnems = (
+        'fadd', 'fsub', 'fmul', 'fdiv', 'fcmp', 'fcmpe', 'fcvt', 'scvtf', 'ucvtf',
+        'fmov', 'fmadd', 'fmsub', 'fnmadd', 'fnmsub', 'fsqrt', 'fabs', 'fneg', 'fcsel', 'frint',
+    )
+    total = 0
+    bad = []
+    for line in out.splitlines():
+        m = insn_re.match(line)
+        if not m:
+            continue
+        total += 1
+        mnem = m.group(1).lower()
+        rest = m.group(2).lower()
+        if mnem.startswith(fp_mnems) or fp_reg_re.search(rest):
+            bad.append(line.strip())
+    if bad:
+        raise SystemExit(f'FP/NEON instructions found in {obj_path.name}: {bad[:8]}')
+    return {'instructions': total, 'fp_neon_instructions': 0}
+
+
 def audit_undefs(nm_tool, archive, tree, extra_objs):
     out = subprocess.check_output([nm_tool, '-u', str(archive)], text=True)
     undefs = {line.strip().split()[-1] for line in out.splitlines() if line.strip() and not line.endswith(':')}
@@ -214,6 +257,8 @@ def main():
                         help='prepared XNU tree containing .cache/xnu-work/osfmk')
     parser.add_argument('--recipe', type=Path,
                         help='IOPlatformExpert.cpo.json from the matching XNU build')
+    parser.add_argument('--bsd-recipe', type=Path,
+                        help='kern_control.o.json C recipe from the matching XNU build')
     parser.add_argument('--ar', default='', help='archiver executable')
     parser.add_argument('--nm', default='', help='nm executable for symbol audit')
     parser.add_argument('--objcopy', default='', help='llvm-objcopy executable')
@@ -228,10 +273,15 @@ def main():
     tree = args.tree.resolve()
     source = REPO / 'drivers' / COMPONENT / (COMPONENT + '.cpp')
     init_source = REPO / 'drivers' / COMPONENT / (COMPONENT + 'Init.cpp')
+    stubs_source = REPO / 'drivers' / COMPONENT / 'MtkSensorsPwrapStubs.c'
     recipe = (args.recipe or (
         tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'
     )).resolve()
+    bsd_recipe = (args.bsd_recipe or (
+        tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/kern_control.o.json'
+    )).resolve()
     record = json.loads(recipe.read_text().strip().rstrip(','))
+    bsd_record = json.loads(bsd_recipe.read_text().strip().rstrip(','))
 
     if not args.output_dir.is_absolute():
         parser.error('--output-dir must be an absolute path')
@@ -243,11 +293,14 @@ def main():
     destination = out / (COMPONENT + '.o')
     late_destination = out / (COMPONENT + '.late.o')
     init_destination = out / (COMPONENT + 'Init.o')
+    stubs_destination = out / 'MtkSensorsPwrapStubs.o'
 
-    command = compile_command(record, source, destination, tree)
-    init_command = compile_command(record, init_source, init_destination, tree)
+    command = compile_command(record, source, destination, tree, is_c=False)
+    init_command = compile_command(record, init_source, init_destination, tree, is_c=False)
+    stubs_command = compile_command(bsd_record, stubs_source, stubs_destination, tree, is_c=True)
     (out / 'compile-command.json').write_text(json.dumps(command, indent=2) + '\n')
     (out / 'init-compile-command.json').write_text(json.dumps(init_command, indent=2) + '\n')
+    (out / 'stubs-compile-command.json').write_text(json.dumps(stubs_command, indent=2) + '\n')
 
     res = subprocess.run(command, cwd=record['directory'], text=True,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -261,18 +314,29 @@ def main():
     if init_res.returncode:
         raise SystemExit(init_res.stdout[-4000:])
 
+    stubs_res = subprocess.run(stubs_command, cwd=bsd_record['directory'], text=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    (out / 'stubs-compile.log').write_text(stubs_res.stdout)
+    if stubs_res.returncode:
+        raise SystemExit(stubs_res.stdout[-4000:])
+
     raw_obj = destination.read_bytes()
     init_obj = init_destination.read_bytes()
+    stubs_obj = stubs_destination.read_bytes()
     raw_info = parse_macho64(raw_obj)
     init_info = parse_macho64(init_obj)
+    stubs_info = parse_macho64(stubs_obj)
     if ('__DATA', '__mod_init_func') in init_info['sections']:
         raise ValueError('NativeMtkSensorsInit.o must not contain __DATA,__mod_init_func')
+    if ('__DATA', '__mod_init_func') in stubs_info['sections']:
+        raise ValueError('MtkSensorsPwrapStubs.o must not contain __DATA,__mod_init_func')
 
     vtable_audit = audit_sensor_vtable(raw_obj, raw_info)
 
     toolchain_root = REPO.parent / 'toolchain'
     clang_dir = Path(command[0]).resolve().parent
     objcopy = find_tool(args.objcopy, [clang_dir / 'llvm-objcopy', 'llvm-objcopy'])
+    objdump = find_tool('', [clang_dir / 'llvm-objdump', 'llvm-objdump'])
     ar = find_tool(args.ar, [toolchain_root / 'CommandLineTools/usr/bin/ar', clang_dir / 'llvm-ar', 'ar'])
     nm = find_tool(args.nm, [toolchain_root / 'CommandLineTools/usr/bin/nm', clang_dir / 'llvm-nm', 'nm'])
 
@@ -293,28 +357,46 @@ def main():
     if raw_obj[rt['offset']:rt['offset'] + rt['size']] != late_obj[lt['offset']:lt['offset'] + lt['size']]:
         raise ValueError('__TEXT,__text changed during deferred metaclass objcopy')
 
+    weak_pwrap_stubs = audit_weak_pwrap_stubs(nm, stubs_destination)
+
     archive = out / ('lib' + COMPONENT + '.a')
     archive.unlink(missing_ok=True)
-    subprocess.run([ar, 'rcs', str(archive), str(late_destination), str(init_destination)], check=True)
+    subprocess.run([
+        ar, 'rcs', str(archive),
+        str(late_destination), str(init_destination), str(stubs_destination),
+    ], check=True)
 
     extra_refs = [args.hid_bindings] if args.hid_bindings else []
     sym_audit = audit_undefs(nm, archive, tree, extra_refs)
     if sym_audit['unexpected_undefs']:
         raise SystemExit(f"Unexpected unresolved symbols in {archive.name}: {sym_audit['unexpected_undefs']}")
+    if '___udivti3' in subprocess.check_output([nm, '-u', str(archive)], text=True):
+        raise SystemExit(f'Forbidden ___udivti3 reference in {archive.name}')
+
+    fp_audit = {
+        late_destination.name: audit_no_fp(objdump, late_destination),
+        init_destination.name: audit_no_fp(objdump, init_destination),
+        stubs_destination.name: audit_no_fp(objdump, stubs_destination),
+    }
 
     report = {
         'source': str(source),
         'init_source': str(init_source),
+        'stubs_source': str(stubs_source),
         'archive': str(archive),
         'source_sha256': hashlib.sha256(source.read_bytes()).hexdigest(),
         'init_source_sha256': hashlib.sha256(init_source.read_bytes()).hexdigest(),
+        'stubs_source_sha256': hashlib.sha256(stubs_source.read_bytes()).hexdigest(),
         'late_object_sha256': hashlib.sha256(late_obj).hexdigest(),
         'init_object_sha256': hashlib.sha256(init_obj).hexdigest(),
+        'stubs_object_sha256': hashlib.sha256(stubs_obj).hexdigest(),
         'archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
+        'weak_pwrap_stubs': weak_pwrap_stubs,
         'mod_init_func_stripped': True,
         'deferred_init_symbol': f'__GLOBAL__sub_I_{COMPONENT}.cpp',
         'entry_symbol': 'native_mtk_sensors_late_probe',
         'vtable_audit': vtable_audit,
+        'fp_audit': fp_audit,
         'symbol_audit': sym_audit,
         'target': 'arm64-apple-ios17.0',
         'werror': True,

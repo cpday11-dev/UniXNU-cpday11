@@ -10,25 +10,41 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-// MT6358 PMIC RTC register map (verified against EDK2 MT6358RtcLib.c and Linux rtc-mt6397.c).
+// MT6358 PMIC RTC register map (verified against stock vendor_boot rtc-mt6397.ko,
+// EDK2 MT6358RtcLib.c, and Linux drivers/rtc/rtc-mt6397.c + mt6358/registers.h).
 constexpr uint16_t kMtkRtcBase        = 0x0588u;
 constexpr uint16_t kMtkRtcRegBbpu     = 0x0588u;  // Base + 0x00
 constexpr uint16_t kMtkRtcRegTcSec    = 0x0592u;  // Base + 0x0A [5:0]
 constexpr uint16_t kMtkRtcRegTcMin    = 0x0594u;  // Base + 0x0C [5:0]
 constexpr uint16_t kMtkRtcRegTcHou    = 0x0596u;  // Base + 0x0E [4:0]
 constexpr uint16_t kMtkRtcRegTcDom    = 0x0598u;  // Base + 0x10 [4:0]
+constexpr uint16_t kMtkRtcRegTcDow    = 0x059Au;  // Base + 0x12 [2:0] (1=Sun..7=Sat)
 constexpr uint16_t kMtkRtcRegTcMth    = 0x059Cu;  // Base + 0x14 [3:0]
 constexpr uint16_t kMtkRtcRegTcYea    = 0x059Eu;  // Base + 0x16 [6:0]
+constexpr uint16_t kMtkRtcRegPowerkey1 = 0x05B0u; // Base + 0x28 (0xA357 when valid)
+constexpr uint16_t kMtkRtcRegPowerkey2 = 0x05B2u; // Base + 0x2A (0x67D2 when valid)
+constexpr uint16_t kMtkRtcRegProt     = 0x05BCu;  // Base + 0x34 (unlock: 0x9136 -> 0x586A)
 constexpr uint16_t kMtkRtcRegWrtgr    = 0x05C2u;  // Base + 0x3A
 
 constexpr uint16_t kMtkRtcBbpuCbusy   = (1u << 6);
+constexpr uint16_t kMtkRtcPowerkey1Val = 0xA357u;
+constexpr uint16_t kMtkRtcPowerkey2Val = 0x67D2u;
+constexpr uint16_t kMtkRtcProtUnlock1 = 0x9136u;
+constexpr uint16_t kMtkRtcProtUnlock2 = 0x586Au;
 
 constexpr uint16_t kMtkRtcSecMask     = 0x003Fu;
 constexpr uint16_t kMtkRtcMinMask     = 0x003Fu;
 constexpr uint16_t kMtkRtcHouMask     = 0x001Fu;
 constexpr uint16_t kMtkRtcDomMask     = 0x001Fu;
+constexpr uint16_t kMtkRtcDowMask     = 0x0007u;
 constexpr uint16_t kMtkRtcMthMask     = 0x000Fu;
 constexpr uint16_t kMtkRtcYeaMask     = 0x007Fu;
+
+// Legacy upstream Linux rtc-mt6397.c (before MTK_RTC_MIN_YEAR_OFFSET=68) wrote
+// tm_year (year - 1900) directly into TC_YEA (e.g. 2020..2027 -> 120..127), which
+// 1968-epoch decodes as 2088..2095. Detect this unambiguous range on read.
+constexpr uint16_t kMtkRtcLegacy1900MinRawYea = 120u;
+constexpr uint32_t kMtkRtcLegacy1900Base      = 1900u;
 
 // Hardware epoch: TC_YEA = 0 represents 1968, TC_YEA = 127 represents 2095.
 constexpr uint32_t kMtkRtcMinYear     = 1968u;
@@ -195,6 +211,42 @@ static inline bool mtk_rtc_regs_to_unix(const MtkRtcRawRegs *regs, uint64_t *out
         return false;
     }
     return mtk_rtc_calendar_to_unix(&cal, out_seconds);
+}
+
+static inline uint16_t mtk_rtc_unix_to_dow(uint64_t seconds) {
+    // 1970-01-01 was Thursday (tm_wday=4). MT6358 TC_DOW is 1-based (1=Sun..7=Sat).
+    const uint64_t days = seconds / 86400ULL;
+    const uint32_t wday0 = static_cast<uint32_t>((days + 4ULL) % 7ULL);
+    return static_cast<uint16_t>(wday0 + 1u);
+}
+
+static inline bool mtk_rtc_regs_to_unix_smart(const MtkRtcRawRegs *regs,
+                                              uint64_t *out_seconds,
+                                              MtkRtcCalendar *out_cal,
+                                              bool *used_legacy_1900) {
+    if (regs == nullptr || out_seconds == nullptr) {
+        return false;
+    }
+    const uint16_t rawYea = static_cast<uint16_t>(regs->yea & kMtkRtcYeaMask);
+    const bool legacy1900 = (rawYea >= kMtkRtcLegacy1900MinRawYea);
+    MtkRtcCalendar cal = {};
+    cal.year   = static_cast<uint16_t>(
+        (legacy1900 ? kMtkRtcLegacy1900Base : kMtkRtcMinYear) + rawYea);
+    cal.month  = static_cast<uint8_t>(regs->mth & kMtkRtcMthMask);
+    cal.day    = static_cast<uint8_t>(regs->dom & kMtkRtcDomMask);
+    cal.hour   = static_cast<uint8_t>(regs->hou & kMtkRtcHouMask);
+    cal.minute = static_cast<uint8_t>(regs->min & kMtkRtcMinMask);
+    cal.second = static_cast<uint8_t>(regs->sec & kMtkRtcSecMask);
+    if (!mtk_rtc_calendar_to_unix(&cal, out_seconds)) {
+        return false;
+    }
+    if (out_cal != nullptr) {
+        *out_cal = cal;
+    }
+    if (used_legacy_1900 != nullptr) {
+        *used_legacy_1900 = legacy1900;
+    }
+    return true;
 }
 
 static inline bool mtk_rtc_unix_to_regs(uint64_t seconds, MtkRtcRawRegs *out_regs) {

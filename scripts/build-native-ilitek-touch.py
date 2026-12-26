@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -53,6 +54,45 @@ def find_objcopy(explicit, clang_path):
     raise FileNotFoundError('llvm-objcopy not found; pass --objcopy PATH')
 
 
+def find_objdump(clang_path):
+    sibling = Path(clang_path).resolve().with_name('llvm-objdump')
+    if sibling.is_file():
+        return str(sibling)
+    found = shutil.which('llvm-objdump')
+    if found:
+        return found
+    raise FileNotFoundError('llvm-objdump not found')
+
+
+FP_MNEM_RE = re.compile(
+    r'^(f[a-z0-9_.]+|ld[1-4]r?|st[1-4]|dup|ins|umov|smov|movi|mvni|ext|tbl|tbx|zip[12]|uzp[12]|trn[12]|'
+    r'cnt|addv|uaddlv|saddlv|umaxv|uminv|smaxv|sminv|cmeq|cmge|cmgt|cmle|cmlt|cmhi|cmhs|cmtst|bsl|bit|bif|'
+    r'shl|ushr|sshr|sqadd|uqadd|sqsub|uqsub|pmul|pmull|aese|aesd|aesmc|aesimc|sha1|sha256)$'
+)
+FP_REG_RE = re.compile(r'\b[vqdshb](?:[0-9]|[12][0-9]|3[01])(?:\.[0-9]+[bhsd])?\b')
+
+
+def audit_no_fp_neon(objdump_path, obj_path):
+    """Fail if any ARM64 FP/NEON instruction or SIMD/FP register appears in __text."""
+    dis = subprocess.check_output([objdump_path, '-d', str(obj_path)], text=True)
+    total_insns = 0
+    bad = []
+    for line in dis.splitlines():
+        if not re.match(r'^\s*[0-9a-f]+:\s+[0-9a-f]{8}\s+', line):
+            continue
+        total_insns += 1
+        parts = line.split('\t', 2)
+        if len(parts) < 2:
+            continue
+        mnem = parts[1].strip().lower()
+        ops = parts[2].split('//', 1)[0].split(';', 1)[0].strip().lower() if len(parts) > 2 else ''
+        if FP_MNEM_RE.match(mnem) or FP_REG_RE.search(ops):
+            bad.append(line.strip())
+    if bad:
+        raise ValueError(f'{obj_path.name} emitted {len(bad)} FP/NEON instructions:\n' + '\n'.join(bad[:12]))
+    return total_insns
+
+
 def compile_command(record, source, destination, tree):
     """Replay the target ABI while redirecting all compiler output files."""
     arguments = record['arguments']
@@ -76,7 +116,7 @@ def compile_command(record, source, destination, tree):
         index += 1
     if not replaced:
         raise ValueError('recipe file is not present in compiler arguments')
-    command += ['-o', str(destination), '-Wall', '-Wextra', '-Werror',
+    command += ['-o', str(destination), '-mgeneral-regs-only', '-Wall', '-Wextra', '-Werror',
                 '-Wno-unknown-warning-option', '-Wno-missing-field-initializers',
                 '-Wno-macro-redefined', '-Wno-unused-parameter', '-Wno-c99-designator',
                 '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
@@ -195,13 +235,19 @@ def main():
     )
     subprocess.run([
         command[0], '-target', 'arm64-apple-ios17.0', '-mkernel', '-ffreestanding',
-        '-fno-builtin', '-O2', '-Wall', '-Wextra', '-Werror',
+        '-mgeneral-regs-only', '-fno-builtin', '-O2', '-Wall', '-Wextra', '-Werror',
         '-c', str(weak_src), '-o', str(weak_obj),
     ], check=True)
     weak_bytes = weak_obj.read_bytes()
     verify_object(weak_bytes)
     if ('__DATA', '__mod_init_func') in macho_sections(weak_bytes):
         raise ValueError('weak defaults object must not contain __DATA,__mod_init_func')
+    objdump = find_objdump(command[0])
+    total_insns = (
+        audit_no_fp_neon(objdump, late_destination)
+        + audit_no_fp_neon(objdump, init_destination)
+        + audit_no_fp_neon(objdump, weak_obj)
+    )
     archive = out / ('lib' + COMPONENT + '.a')
     ar_cmd = args.ar.split() + ['rcs', str(archive), str(late_destination), str(init_destination), str(weak_obj)]
     subprocess.run(ar_cmd, check=True)
@@ -219,6 +265,9 @@ def main():
         'init_object_sha256': hashlib.sha256(init_obj).hexdigest(),
         'archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
         'mod_init_func_stripped': True,
+        'general_regs_only': True,
+        'total_insns': total_insns,
+        'fp_neon_insns': 0,
         'deferred_init_symbol': f'__GLOBAL__sub_I_{COMPONENT}.cpp',
         'entry_symbol': 'native_ilitek_touch_late_probe',
         'target': 'arm64-apple-ios17.0',

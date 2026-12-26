@@ -1,0 +1,68 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1343,6 +1343,64 @@ bsd_autoconf(void)
+ 	extern void native_mtk_mali_late_probe(void);
+ 	native_mtk_mali_late_probe();
+ #endif
++#if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_MTK_CHARGER) && XNU_NATIVE_MTK_CHARGER
++	/* Start Coolpad CPDAY11 MT6375 I2C5 charger first so the shared i2c5
++	 * bus lock and mtk_charger_* hooks are ready before NativeMtkTypec.
++	 */
++	extern void native_mtk_charger_late_probe(void);
++	native_mtk_charger_late_probe();
++#endif
++#if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_MTK_USB) && XNU_NATIVE_MTK_USB
++	/* Start Coolpad CPDAY11 MT6789 USB2 gadget + IOUSBDeviceFamily/usbmuxd
++	 * before NativeMtkTypec so native_mtk_usb_vbus notifications resolve cleanly.
++	 */
++	extern void native_mtk_usb_late_probe(void);
++	native_mtk_usb_late_probe();
++#endif
++#if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_MTK_TYPEC) && XNU_NATIVE_MTK_TYPEC
++	/* Start Coolpad CPDAY11 MT6375 TCPC / USB-PD controller after Charger and USB
++	 * (QEMU dead-bus guarded before I2C5/TCPC registration).
++	 */
++	extern void native_mtk_typec_late_probe(void);
++	native_mtk_typec_late_probe();
++#endif
++#if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_MTK_AUDIO_INPUT) && XNU_NATIVE_MTK_AUDIO_INPUT
++	/* Start Coolpad CPDAY11 MT6789 AFE UL1 / MT6358 ADC microphone + jack detect
++	 * after NativeMtkPwrap and NativeMtkAudio.
++	 */
++	extern void native_mtk_audio_input_late_probe(void);
++	native_mtk_audio_input_late_probe();
++#endif
++#if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_MTK_SDCARD) && XNU_NATIVE_MTK_SDCARD
++	/* Start Coolpad CPDAY11 MT6789 MSDC1 microSD controller after NativeMtkPwrap
++	 * (strict AO-only dead-bus guard before MSDC1 ungate).
++	 */
++	extern void native_mtk_sdcard_late_probe(void);
++	native_mtk_sdcard_late_probe();
++#endif
++#if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_MTK_PLATFORM_MISC) && XNU_NATIVE_MTK_PLATFORM_MISC
++	/* Start Coolpad CPDAY11 MT6789 platform misc (SMC TRNG, MT6375 torch,
++	 * PMIC side-switch, efuse telemetry).
++	 */
++	extern void native_mtk_misc_late_probe(void);
++	native_mtk_misc_late_probe();
++#endif
++#if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_MTK_BLUETOOTH) && XNU_NATIVE_MTK_BLUETOOTH
++	/* Start Coolpad CPDAY11 MT6789 CONNSYS Bluetooth (BTIF/APDMA/STP/H4 +
++	 * AppleOnboardSerialSkywalkInterface) BEFORE Wi-Fi so BT's APDMA BTIF
++	 * transport + RX pump attach to NativeMtkConnsys before Wi-Fi powers on
++	 * CONNSYS (eliminating any PIO-vs-APDMA BTIF handover race).
++	 */
++	extern void native_mtk_bluetooth_late_probe(void);
++	native_mtk_bluetooth_late_probe();
++#endif
++#if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_MTK_WIFI) && XNU_NATIVE_MTK_WIFI
++	/* Start Coolpad CPDAY11 MT6789 CONNSYS Wi-Fi 5 (IO80211Interface) after
++	 * IONetworkingFamily prelink, NativeMtkPwrap, and NativeMtkBluetooth.
++	 */
++	extern void native_mtk_wifi_late_probe(void);
++	native_mtk_wifi_late_probe();
++#endif
+ 	return result;
+ }
+ 
