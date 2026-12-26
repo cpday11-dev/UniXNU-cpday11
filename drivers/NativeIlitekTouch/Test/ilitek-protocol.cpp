@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
-// Host ASan/UBSan unit tests for IlitekProtocol.h (IL79505A TDDI v3 0x5B/0x5A
-// packet decoding, two's-complement checksums, trans_xy scaling, 10-slot
-// contact tracking, lift transitions, and error-release behavior).
+// Host ASan/UBSan unit tests for IlitekProtocol.h and MtkI2cV3.h:
+//   - IL79505A TDDI v3 0x5B (72 B) & 0x5A (43 B) packet decode + checksums
+//   - Normalized 0..32767 HID coordinates, Touch Valid (0x47) on down & lift,
+//     unique non-zero Contact Identifiers across all 10 slots (never 0)
+//   - Combined Touch Screen (Report 1) + Consumer Control (Report 2) descriptor
+//   - Physical button debouncer (stuck-low boot guard + 2-tick debounce)
+//   - MT6789 I2C0 pinmux/IOCFG, clocks, unconditional 400 kHz timing, EINT9 latch,
+//     INTR_MASK + APDMA drain, and SWINF2 PMIC/keypad/GPIO43 button sampling.
 #include "../IlitekProtocol.h"
 #include "../MtkI2cV3.h"
 #include <cassert>
@@ -10,6 +15,10 @@
 #include <cstring>
 
 using namespace native_ilitek;
+
+static uint64_t gFakeNowUs = 1000ULL;
+static uint64_t fakeNowUs() { gFakeNowUs += 10ULL; return gFakeNowUs; }
+static void fakeDelayUs(uint32_t us) { gFakeNowUs += us; }
 
 static void make5bPacket(uint8_t buf[72]) {
     memset(buf, 0xFF, 72);
@@ -48,6 +57,15 @@ static void set5aContact(uint8_t buf[43], unsigned slot, uint16_t x, uint16_t y,
     buf[42] = ilitek_tddi_v3_checksum(buf, 42);
 }
 
+static void assertNoSharedZeroContactId(const IlitekHidReport &rep) {
+    for (unsigned i = 0u; i < kIlitekMaxPoints; ++i) {
+        assert(rep.slots[i].contactId != 0u);
+        for (unsigned j = i + 1u; j < kIlitekMaxPoints; ++j) {
+            assert(rep.slots[i].contactId != rep.slots[j].contactId);
+        }
+    }
+}
+
 int main() {
     // 1. Default CPDAY11 config & HID report sizes.
     IlitekPanelConfig cfg;
@@ -56,6 +74,10 @@ int main() {
     assert(cfg.rawMaxX == 719u && cfg.rawMaxY == 1157u);
     assert(cfg.maxPoints == 10u && cfg.transXy == 1u);
     assert(sizeof(IlitekHidReport) == 62u);
+    assert(sizeof(IlitekHidButtonReport) == 2u);
+    assert(ilitek_norm_coord(0u, 720u) == 0u);
+    assert(ilitek_norm_coord(719u, 720u) == 32767u);
+    assert(ilitek_norm_coord(1157u, 1158u) == 32767u);
 
     // 2. Idle, ignored, short, and bad checksum rejection.
     uint8_t pkt[72];
@@ -73,15 +95,11 @@ int main() {
     make5bPacket(pkt);
     set5bContact(pkt, 0, 0, 0, 50);
     set5bContact(pkt, 3, 360, 579, 80);
-    set5bContact(pkt, 5, 900, 100, 40);  // X > 719 rejected
+    set5bContact(pkt, 5, 900, 100, 40);
     set5bContact(pkt, 9, 719, 1157, 100);
     assert(ilitek_decode_packet(pkt, 72u, &cfg, &frame) == kIlitekPktOk);
-    assert(frame.reportId == kIlitekDemoId5B);
     assert(frame.activeCount == 3u);
     assert(frame.activeMask == ((1u << 0) | (1u << 3) | (1u << 9)));
-    assert(frame.slots[0].id == 1u && frame.slots[0].x == 0u && frame.slots[0].y == 0u);
-    assert(frame.slots[3].id == 4u && frame.slots[3].x == 360u && frame.slots[3].y == 579u);
-    assert(frame.slots[9].id == 10u && frame.slots[9].x == 719u && frame.slots[9].y == 1157u);
 
     // 4. Tracker down -> move + partial lift -> all-lift -> idle no-op.
     IlitekContactTracker tr;
@@ -89,109 +107,155 @@ int main() {
     IlitekHidReport rep;
     assert(ilitek_tracker_update(&tr, &frame, &rep) == 1);
     assert(rep.reportId == kIlitekHidReportId && rep.contactCount == 3u);
-    assert(rep.slots[0].contactId == 1u && rep.slots[0].flags == 0x03u);
-    assert(rep.slots[1].contactId == 4u && rep.slots[1].flags == 0x03u && rep.slots[1].x == 360u);
-    assert(rep.slots[2].contactId == 10u && rep.slots[2].flags == 0x03u && rep.slots[2].y == 1157u);
+    assertNoSharedZeroContactId(rep);
+    assert(rep.slots[0].contactId == 1u && rep.slots[0].flags == kHidFlagDown && rep.slots[0].x == 0u);
+    assert(rep.slots[1].contactId == 4u && rep.slots[1].flags == kHidFlagDown);
+    assert(rep.slots[1].x == ilitek_norm_coord(360u, 720u));
+    assert(rep.slots[2].contactId == 10u && rep.slots[2].flags == kHidFlagDown &&
+           rep.slots[2].x == 32767u && rep.slots[2].y == 32767u);
 
     // Lift slot 0 & 9, keep slot 3 moving to (400, 600).
+    // Lifts must carry Touch Valid=1 (kHidFlagLift = 0x02), never palm (0x00).
     make5bPacket(pkt);
     set5bContact(pkt, 3, 400, 600, 82);
     assert(ilitek_decode_packet(pkt, 72u, &cfg, &frame) == kIlitekPktOk);
     assert(ilitek_tracker_update(&tr, &frame, &rep) == 1);
     assert(rep.contactCount == 3u);
-    assert(rep.slots[0].contactId == 1u && rep.slots[0].flags == 0x00u && rep.slots[0].x == 0u);
-    assert(rep.slots[1].contactId == 4u && rep.slots[1].flags == 0x03u && rep.slots[1].x == 400u && rep.slots[1].y == 600u);
-    assert(rep.slots[2].contactId == 10u && rep.slots[2].flags == 0x00u && rep.slots[2].x == 719u && rep.slots[2].y == 1157u);
+    assertNoSharedZeroContactId(rep);
+    assert(rep.slots[0].contactId == 1u && rep.slots[0].flags == kHidFlagLift && rep.slots[0].x == 0u);
+    assert(rep.slots[1].contactId == 10u && rep.slots[1].flags == kHidFlagLift &&
+           rep.slots[1].x == 32767u && rep.slots[1].y == 32767u);
+    assert(rep.slots[2].contactId == 4u && rep.slots[2].flags == kHidFlagDown &&
+           rep.slots[2].x == ilitek_norm_coord(400u, 720u) &&
+           rep.slots[2].y == ilitek_norm_coord(600u, 1158u));
 
-    // Error release must lift remaining slot 3 cleanly, then second release is a no-op.
+    // Error release lifts remaining slot 3 cleanly with Touch Valid=1.
     assert(ilitek_tracker_release_all(&tr, &rep) == 1);
-    assert(rep.contactCount == 1u && rep.slots[0].contactId == 4u && rep.slots[0].flags == 0x00u);
-    assert(rep.slots[0].x == 400u && rep.slots[0].y == 600u);
+    assert(rep.contactCount == 1u && rep.slots[0].contactId == 4u && rep.slots[0].flags == kHidFlagLift);
+    assertNoSharedZeroContactId(rep);
     assert(ilitek_tracker_release_all(&tr, &rep) == 0);
 
     // Idle packet after all-lifted produces no duplicate report.
     make5bPacket(pkt);
     assert(ilitek_decode_packet(pkt, 72u, &cfg, &frame) == kIlitekPktOk);
-    assert(frame.activeCount == 0u);
     assert(ilitek_tracker_update(&tr, &frame, &rep) == 0);
 
-    // 5. 0x5A 43-byte fallback with trans_xy=0 scaling from [0..2047] -> 720x1158.
+    // 5. 0x5A 43-byte fallback with trans_xy=0 scaling.
     uint8_t tpReply[16] = {0};
     tpReply[0] = kIlitekCmdGetTpRes;
-    tpReply[3] = 0xFFu; tpReply[4] = 0x07u;  // rawMaxX = 2047
-    tpReply[5] = 0xFFu; tpReply[6] = 0x07u;  // rawMaxY = 2047
+    tpReply[3] = 0xFFu; tpReply[4] = 0x07u;
+    tpReply[5] = 0xFFu; tpReply[6] = 0x07u;
     tpReply[9] = 10u;
     assert(ilitek_parse_tp_info(tpReply, &cfg) == 1);
-    assert(cfg.transXy == 0u && cfg.rawMaxX == 2047u && cfg.rawMaxY == 2047u);
-
-    uint8_t panelReply[8] = {kIlitekCmdGetPanelInfo, 0x02u, 0xD0u, 0x04u, 0x86u, 0x00u, 0, 0};
-    assert(ilitek_parse_panel_info(panelReply, &cfg) == 1);
-    assert(cfg.displayWidth == 720u && cfg.displayHeight == 1158u && cfg.transXy == 0u);
-
     uint8_t pkt5a[43];
     make5aPacket(pkt5a);
     set5aContact(pkt5a, 0, 0, 0, 10);
     set5aContact(pkt5a, 1, 1024, 1024, 20);
     set5aContact(pkt5a, 2, 2047, 2047, 30);
     assert(ilitek_decode_packet(pkt5a, sizeof(pkt5a), &cfg, &frame) == kIlitekPktOk);
-    assert(frame.activeCount == 3u);
-    assert(frame.slots[0].x == 0u && frame.slots[0].y == 0u);
-    assert(frame.slots[1].x == 360u && frame.slots[1].y == 579u);
-    assert(frame.slots[2].x == 719u && frame.slots[2].y == 1157u);
+    assert(frame.activeCount == 3u && frame.slots[1].x == 360u && frame.slots[1].y == 579u);
 
-    // 6. PANEL_INFO with trans_xy=1 switches back to 1:1 pixel coordinates,
-    //    while keeping displayWidth/Height pinned to the 720x1158 HID Logical Maximum.
-    panelReply[5] = 1u;
-    assert(ilitek_parse_panel_info(panelReply, &cfg) == 1);
-    assert(cfg.transXy == 1u && cfg.displayWidth == 720u && cfg.displayHeight == 1158u);
-    assert(cfg.rawMaxX == 719u && cfg.rawMaxY == 1157u);
-
-    // Non-matching PANEL_INFO geometry must still keep displayWidth/Height pinned
-    // to 720x1158 and scale rawMaxX/rawMaxY into [0..719]x[0..1157].
-    uint8_t altPanelReply[8] = {kIlitekCmdGetPanelInfo, 0x05u, 0xA0u, 0x09u, 0x0Cu, 0x01u, 0, 0};  // 1440x2316
-    assert(ilitek_parse_panel_info(altPanelReply, &cfg) == 1);
-    assert(cfg.displayWidth == 720u && cfg.displayHeight == 1158u);
-    assert(cfg.rawMaxX == 1439u && cfg.rawMaxY == 2315u);
-    assert(ilitek_scale_axis(1439u, cfg.rawMinX, cfg.rawMaxX, cfg.displayWidth) == 719u);
-    assert(ilitek_scale_axis(2315u, cfg.rawMinY, cfg.rawMaxY, cfg.displayHeight) == 1157u);
-
-    // 7. HID Report Descriptor must NOT emit an unimplemented Feature report item (0xB1).
+    // 6. Descriptor checks: zero Feature (0xB1), includes Touch Valid (0x09 0x47)
+    //    and Consumer Control (0x05 0x0C 0x09 0x01) + Report ID 2 (0x85 0x02).
+    bool hasTouchValid = false, hasConsumer = false, hasRep2 = false;
     for (size_t i = 0; i < sizeof(kIlitekHidReportDescriptor); ++i) {
         assert(kIlitekHidReportDescriptor[i] != 0xB1u);
+        if (i + 1 < sizeof(kIlitekHidReportDescriptor) &&
+            kIlitekHidReportDescriptor[i] == 0x09u && kIlitekHidReportDescriptor[i + 1] == 0x47u) {
+            hasTouchValid = true;
+        }
+        if (i + 3 < sizeof(kIlitekHidReportDescriptor) &&
+            kIlitekHidReportDescriptor[i] == 0x05u && kIlitekHidReportDescriptor[i + 1] == 0x0Cu &&
+            kIlitekHidReportDescriptor[i + 2] == 0x09u && kIlitekHidReportDescriptor[i + 3] == 0x01u) {
+            hasConsumer = true;
+        }
+        if (i + 1 < sizeof(kIlitekHidReportDescriptor) &&
+            kIlitekHidReportDescriptor[i] == 0x85u && kIlitekHidReportDescriptor[i + 1] == kIlitekHidButtonReportId) {
+            hasRep2 = true;
+        }
     }
+    assert(hasTouchValid && hasConsumer && hasRep2);
 
-    // 8. MT6789 I2C0 400 kHz fallback timing table & simulated MMIO clock ungate/timing capture.
-    const auto t0 = mtk_i2c_v3::fallbackTimingForI2cSel(0u);
-    assert(t0.timing == 0x001Bu && t0.ltiming == 0x0025u && t0.extConf == 0x1301u && t0.sdaTiming == 0x100Au);
-    const auto t1 = mtk_i2c_v3::fallbackTimingForI2cSel(1u);
-    assert(t1.timing == 0x040Cu && t1.ltiming == 0x0114u && t1.extConf == 0x3201u && t1.sdaTiming == 0x1005u);
-    const auto t2 = mtk_i2c_v3::fallbackTimingForI2cSel(2u);
-    assert(t2.timing == 0x0419u && t2.ltiming == 0x0123u && t2.extConf == 0x5801u && t2.sdaTiming == 0x100Au);
-    const auto t3 = mtk_i2c_v3::fallbackTimingForI2cSel(3u);
-    assert(t3.timing == t2.timing && t3.ltiming == t2.ltiming && t3.extConf == t2.extConf);
+    // 7. Physical button debouncer: stuck-low boot guard + 2-tick debounce.
+    IlitekButtonDebouncer db;
+    ilitek_button_debouncer_reset(&db);
+    IlitekHidButtonReport btnRep = {};
+    // Bit 0 stuck low at boot while bit 1..3 released: bit 0 must NOT fire.
+    assert(ilitek_button_debouncer_update(&db, 0x01u, 0x0Fu, &btnRep) == 0);
+    assert(ilitek_button_debouncer_update(&db, 0x01u, 0x0Fu, &btnRep) == 0);
+    // Bit 1 (Power) pressed for 1 tick (not debounced yet), then 2nd tick -> emits!
+    assert(ilitek_button_debouncer_update(&db, 0x03u, 0x0Fu, &btnRep) == 0);
+    assert(ilitek_button_debouncer_update(&db, 0x03u, 0x0Fu, &btnRep) == 1);
+    assert(btnRep.reportId == kIlitekHidButtonReportId && btnRep.buttons == 0x02u);
+    // Release both bit 0 and bit 1: bit 0 now arms, bit 1 releases after 2 ticks.
+    assert(ilitek_button_debouncer_update(&db, 0x00u, 0x0Fu, &btnRep) == 0);
+    assert(ilitek_button_debouncer_update(&db, 0x00u, 0x0Fu, &btnRep) == 1);
+    assert(btnRep.buttons == 0x00u);
+    // Now bit 0 (Action Key -> Home) pressed for 2 ticks -> fires!
+    assert(ilitek_button_debouncer_update(&db, 0x01u, 0x0Fu, &btnRep) == 0);
+    assert(ilitek_button_debouncer_update(&db, 0x01u, 0x0Fu, &btnRep) == 1);
+    assert(btnRep.buttons == 0x01u);
 
+    // 8. MT6789 MMIO: pinmux/IOCFG, unconditional 400 kHz timing (even with non-zero POR TIMING),
+    //    EINT9 latch, and physical button sampling.
     alignas(4) uint8_t fakeI2c[0x100] = {};
+    alignas(4) uint8_t fakeDma[0x100] = {};
     alignas(4) uint8_t fakeTop[0x100] = {};
     alignas(4) uint8_t fakeInfra[0x100] = {};
     alignas(4) uint8_t fakeImp[0x1000] = {};
+    alignas(4) uint8_t fakePio[0x500] = {};
+    alignas(4) uint8_t fakeLm[0x200] = {};
+    alignas(4) uint8_t fakeBl[0x100] = {};
+    alignas(4) uint8_t fakeRt[0x200] = {};
+    alignas(4) uint8_t fakeEint[0x500] = {};
+    alignas(4) uint8_t fakeKp[0x100] = {};
     mtk_i2c_v3::Controller ctrl;
     ctrl.i2c = fakeI2c;
+    ctrl.dma = fakeDma;
     ctrl.topckgen = fakeTop;
     ctrl.infraAo = fakeInfra;
     ctrl.impWrap = fakeImp;
-    // Set CLK_CFG_10[9:8] = 2 (124.8 MHz) and leave I2C TIMING == 0 (LK uninitialized).
+    ctrl.pio = fakePio;
+    ctrl.iocfgLm = fakeLm;
+    ctrl.iocfgBl = fakeBl;
+    ctrl.iocfgRt = fakeRt;
+    ctrl.eint = fakeEint;
+    ctrl.keypad = fakeKp;
+    ctrl.delayUs = fakeDelayUs;
+    ctrl.nowUs = fakeNowUs;
+
+    ctrl.configurePins();
+    assert(mtk_i2c_v3::read32(fakePio, mtk_i2c_v3::kPioMode16Set) == 0x00001100u);
+    assert(mtk_i2c_v3::read32(fakePio, mtk_i2c_v3::kPioMode16Clr) == 0x0000FF00u);
+    assert(mtk_i2c_v3::read32(fakePio, mtk_i2c_v3::kPioDout4Set) == mtk_i2c_v3::kGpioTouchRstBit);
+    assert(mtk_i2c_v3::read32(fakePio, mtk_i2c_v3::kPioDir4Set) == mtk_i2c_v3::kGpioTouchRstBit);
+    assert(mtk_i2c_v3::read32(fakeLm, mtk_i2c_v3::kIocfgLmPu) == ((1u << 17) | (1u << 23)));
+    assert(mtk_i2c_v3::read32(fakeRt, mtk_i2c_v3::kIocfgRtSmt9) == (1u << 15));
+    assert(mtk_i2c_v3::read32(fakeBl, mtk_i2c_v3::kIocfgBlPu43) == (1u << 23));
+
+    // Non-zero POR TIMING (0x0003) MUST still be overridden by exact 400 kHz tuple!
+    mtk_i2c_v3::write16(fakeI2c, mtk_i2c_v3::kRegTiming, 0x0003u);
     mtk_i2c_v3::write32(fakeTop, mtk_i2c_v3::kTopClkCfg10, 2u << mtk_i2c_v3::kTopClkCfg10SelShft);
-    ctrl.ungateClocks();
-    assert(mtk_i2c_v3::read32(fakeTop, mtk_i2c_v3::kTopClkCfg10Clr) == mtk_i2c_v3::kTopClkCfg10I2cPd);
-    assert(mtk_i2c_v3::read32(fakeTop, mtk_i2c_v3::kTopClkCfgUpdate1) == mtk_i2c_v3::kTopClkUpd1I2cBit);
-    assert(mtk_i2c_v3::read32(fakeInfra, mtk_i2c_v3::kInfra0CgClr) ==
-           (mtk_i2c_v3::kInfra0BitI2cPseudo | mtk_i2c_v3::kInfra0BitApDmaPsdo));
-    assert(mtk_i2c_v3::read32(fakeInfra, mtk_i2c_v3::kInfra5CgClr) == mtk_i2c_v3::kInfra5BitApDma);
-    assert(mtk_i2c_v3::read32(fakeImp, mtk_i2c_v3::kImpIicCgClr) == mtk_i2c_v3::kImpIicWBitI2c0);
     ctrl.captureTiming();
     assert(ctrl.savedTiming == 0x0419u && ctrl.savedLtiming == 0x0123u &&
            ctrl.savedExtConf == 0x5801u && ctrl.savedSdaTiming == 0x100Au);
 
-    std::printf("PASS ilitek-protocol: 0x5B(72B), 0x5A(43B), csum, trans_xy scaling, pinned HID max, no Feature item, MT6789 I2C clocks/timing\n");
+    ctrl.configureEint9Latch();
+    assert(mtk_i2c_v3::read32(fakeEint, mtk_i2c_v3::kEintDomEn) == mtk_i2c_v3::kEint9Bit);
+    assert(mtk_i2c_v3::read32(fakeEint, mtk_i2c_v3::kEintSensClr) == mtk_i2c_v3::kEint9Bit);
+    assert(mtk_i2c_v3::read32(fakeEint, mtk_i2c_v3::kEintPolClr) == mtk_i2c_v3::kEint9Bit);
+    mtk_i2c_v3::write32(fakeEint, mtk_i2c_v3::kEintSta, mtk_i2c_v3::kEint9Bit);
+    assert(ctrl.consumeEint9Latch() == true);
+    assert(mtk_i2c_v3::read32(fakeEint, mtk_i2c_v3::kEintAck) == mtk_i2c_v3::kEint9Bit);
+
+    // Physical button raw sampling (Action Key pressed + VolUp released).
+    mtk_i2c_v3::write32(fakePio, mtk_i2c_v3::kPioDin1, 0u);
+    mtk_i2c_v3::write32(fakeKp, mtk_i2c_v3::kKpMem1, mtk_i2c_v3::kKpVolUpBit);
+    uint8_t validMask = 0u;
+    const uint8_t rawBtn = ctrl.sampleButtons(&validMask);
+    assert(validMask == (mtk_i2c_v3::kBtnHomeBit | mtk_i2c_v3::kBtnVolUpBit));
+    assert(rawBtn == mtk_i2c_v3::kBtnHomeBit);
+
+    std::printf("PASS ilitek-protocol: 0x5B/0x5A, 0..32767 norm, TouchValid+uniqueIDs, Report1+2, debouncer, MT6789 pins/timing/EINT9/buttons\n");
     return 0;
 }

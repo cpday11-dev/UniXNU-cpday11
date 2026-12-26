@@ -102,6 +102,23 @@ reg = "000009480000000000000e0000000000"
 # Declare virtual-platform PMGR bypass until a board PMGR stub is integrated.
 "vmm-present" = 1
 
+# Native iPadOS 17 "Swipe up to open" + Home-bar gesture identity (J120AP).
+# Combined with NativeIlitekTouch's FromEdgeTip (0x800) hook on IOHIDEventDriver
+# slot 198, this replaces "Press home to open" with swipe-up unlock without any
+# OS/SpringBoard binary patches (docs/guide/mobilegestalt.md).
+[adt.product.u32]
+"thin-bezel" = 1
+
+[adt.buttons.string]
+"compatible" = "buttons"
+"device_type" = "buttons"
+
+[adt.buttons.strings]
+"button-names" = ["hold", "voldown", "volup"]
+
+[adt.buttons.u32]
+"home-button-type" = 2
+
 [adt.options]
 
 [package]

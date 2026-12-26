@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
-// Pure-C Ilitek IL79505A (TDDI v3) touch packet decoder, contact tracker, and
-// USB HID Digitizer Touch Screen report descriptor for Coolpad CPDAY11
-// (720x1158 portrait panel, I2C0 @ 0x41).
+// Pure-C Ilitek IL79505A (TDDI v3) touch packet decoder, contact tracker,
+// physical button debouncer, and combined USB HID Digitizer Touch Screen +
+// Consumer Control report descriptor for Coolpad CPDAY11 (720x1158 portrait
+// panel, I2C0 @ 0x41, iPadOS 17.7.11 21H461).
 //
 // Protocol facts verified against nura/mtk_g99-mainline
 // drivers/input/touchscreen/ilitek_ts_i2c.c (ilitek,il79505a):
@@ -12,6 +13,15 @@
 //     lifted), [42] = (uint8_t)(-sum(0..41))
 //   - Report 0x00: idle / empty frame (ignored, no state change)
 //   - TP_INFO (0xF6 0x20 -> 0x20 -> 16 B), PANEL_INFO (0x29 -> 8 B)
+//
+// iPadOS 17 (21H461) IOHIDEventDriver / backboardd HID contract:
+//   - Report ID 1 (62 B): 10-finger Touch Screen (0x0D/0x04), normalized
+//     0..32767 X/Y, Tip Switch (0x42) + Touch Valid/Confidence (0x47) +
+//     In Range (0x32), unique non-zero Contact Identifier (1..10 active/lifted,
+//     16..25 unused so unused slots never share contactId=0), Contact Count.
+//   - Report ID 2 (2 B): Consumer Control (0x0C/0x01) matching 21H461's
+//     Peppy Touch Display (Transport="FIFO", zero IOMatchDefer) and carrying
+//     Home/Menu (0x40), Power (0x30), Vol+ (0xE9), Vol- (0xEA).
 #pragma once
 
 #include <stddef.h>
@@ -35,7 +45,18 @@ static const unsigned kIlitekMaxPoints = 10u;
 
 static const uint16_t kCpday11DisplayWidth = 720u;
 static const uint16_t kCpday11DisplayHeight = 1158u;
+static const uint16_t kIlitekHidLogicalMax = 32767u;  // 0x7FFF normalized axis
 static const uint8_t kIlitekHidReportId = 0x01u;
+static const uint8_t kIlitekHidButtonReportId = 0x02u;
+
+// Per-finger flags in IlitekHidSlot.flags (Report ID 1).
+// Touch Valid (0x47) MUST be 1 for every active or lifting finger so
+// IOHIDEventDriver never downgrades a contact to a palm/hand.
+static const uint8_t kHidFlagTipSwitch  = 1u << 0;  // Usage 0x42
+static const uint8_t kHidFlagTouchValid = 1u << 1;  // Usage 0x47 (Confidence)
+static const uint8_t kHidFlagInRange    = 1u << 2;  // Usage 0x32
+static const uint8_t kHidFlagDown       = kHidFlagTipSwitch | kHidFlagTouchValid | kHidFlagInRange;
+static const uint8_t kHidFlagLift       = kHidFlagTouchValid;
 
 typedef enum IlitekPacketStatus {
     kIlitekPktOk = 0,
@@ -73,13 +94,14 @@ typedef struct IlitekTouchFrame {
 } IlitekTouchFrame;
 
 // Packed USB HID input report (Report ID 1): 10 parallel finger slots + Contact Count.
-// Each slot is 6 bytes: [flags: bit0=TipSwitch, bit1=InRange], [contactId: 1..10],
-// [x_lo, x_hi], [y_lo, y_hi]. Total = 1 + 10*6 + 1 = 62 bytes.
+// Each slot is 6 bytes: [flags: b0=TipSwitch, b1=TouchValid, b2=InRange],
+// [contactId: 1..10 active/lifted, 16..25 unused], [x_lo, x_hi (0..32767)],
+// [y_lo, y_hi (0..32767)]. Total = 1 + 10*6 + 1 = 62 bytes.
 typedef struct __attribute__((packed)) IlitekHidSlot {
-    uint8_t flags;      // bit 0: Tip Switch, bit 1: In Range
-    uint8_t contactId;  // 1..10
-    uint16_t x;         // little-endian 0..719
-    uint16_t y;         // little-endian 0..1157
+    uint8_t flags;
+    uint8_t contactId;
+    uint16_t x;
+    uint16_t y;
 } IlitekHidSlot;
 
 typedef struct __attribute__((packed)) IlitekHidReport {
@@ -88,12 +110,62 @@ typedef struct __attribute__((packed)) IlitekHidReport {
     uint8_t contactCount;
 } IlitekHidReport;
 
+// Packed USB HID Consumer Control report (Report ID 2): 2 bytes.
+// bits: b0=Menu/Home (0x40), b1=Power (0x30), b2=Vol+ (0xE9), b3=Vol- (0xEA).
+typedef struct __attribute__((packed)) IlitekHidButtonReport {
+    uint8_t reportId;   // kIlitekHidButtonReportId (2)
+    uint8_t buttons;
+} IlitekHidButtonReport;
+
 typedef struct IlitekContactTracker {
     uint16_t prevActiveMask;
-    uint16_t lastX[10];
-    uint16_t lastY[10];
+    uint16_t lastNormX[10];
+    uint16_t lastNormY[10];
     uint32_t consecutiveErrors;
 } IlitekContactTracker;
+
+// Hardware button debouncer with boot stuck-low guard:
+// A button bit only arms once observed released (0) so a floating/unmapped pin
+// stuck low at boot never emits phantom presses. Requires 2 consecutive matching
+// samples (16 ms @ 8 ms poll) before updating reportedMask.
+typedef struct IlitekButtonDebouncer {
+    uint8_t armedMask;
+    uint8_t candidateMask;
+    uint8_t reportedMask;
+    uint8_t stableCount;
+} IlitekButtonDebouncer;
+
+static inline void ilitek_button_debouncer_reset(IlitekButtonDebouncer *db) {
+    memset(db, 0, sizeof(*db));
+}
+
+static inline int ilitek_button_debouncer_update(IlitekButtonDebouncer *db,
+                                                 uint8_t rawPressed,
+                                                 uint8_t validMask,
+                                                 IlitekHidButtonReport *outReport) {
+    if (!db || !outReport) {
+        return 0;
+    }
+    const uint8_t known = (uint8_t)(validMask & 0x0Fu);
+    const uint8_t released = (uint8_t)(known & (uint8_t)(~rawPressed));
+    db->armedMask |= released;
+    const uint8_t filtered = (uint8_t)(rawPressed & known & db->armedMask);
+    if (filtered == db->candidateMask) {
+        if (db->stableCount < 2u) {
+            db->stableCount++;
+        }
+    } else {
+        db->candidateMask = filtered;
+        db->stableCount = 1u;
+    }
+    if (db->stableCount >= 2u && db->candidateMask != db->reportedMask) {
+        db->reportedMask = db->candidateMask;
+        outReport->reportId = kIlitekHidButtonReportId;
+        outReport->buttons = db->reportedMask;
+        return 1;
+    }
+    return 0;
+}
 
 static inline void ilitek_panel_config_default(IlitekPanelConfig *cfg) {
     cfg->displayWidth = kCpday11DisplayWidth;
@@ -148,8 +220,7 @@ static inline int ilitek_parse_tp_info(const uint8_t buf[16], IlitekPanelConfig 
 }
 
 // Parse PANEL_INFO (0x29) 8-byte reply. Keeps cfg->displayWidth/Height pinned
-// to the HID report descriptor's fixed 720x1158 logical range (0..719 x 0..1157)
-// and updates only the raw coordinate bounds / transXy flag.
+// to 720x1158 and updates only the raw coordinate bounds / transXy flag.
 static inline int ilitek_parse_panel_info(const uint8_t buf[8], IlitekPanelConfig *cfg) {
     if (!buf || !cfg || buf[0] != kIlitekCmdGetPanelInfo) {
         return 0;
@@ -188,6 +259,19 @@ static inline uint16_t ilitek_scale_axis(uint16_t raw, uint16_t rawMin, uint16_t
     const uint32_t num = (uint32_t)(raw - rawMin) * (uint32_t)dispMax + (span / 2u);
     const uint32_t scaled = num / span;
     return scaled > dispMax ? dispMax : (uint16_t)scaled;
+}
+
+// Normalize pixel coordinate [0..displaySize-1] into HID logical range [0..32767].
+static inline uint16_t ilitek_norm_coord(uint16_t px, uint16_t displaySize) {
+    if (displaySize <= 1u) {
+        return 0u;
+    }
+    const uint32_t maxPx = (uint32_t)(displaySize - 1u);
+    if ((uint32_t)px >= maxPx) {
+        return kIlitekHidLogicalMax;
+    }
+    const uint32_t v = ((uint32_t)px * (uint32_t)kIlitekHidLogicalMax + (maxPx / 2u)) / maxPx;
+    return v > kIlitekHidLogicalMax ? kIlitekHidLogicalMax : (uint16_t)v;
 }
 
 static inline IlitekPacketStatus ilitek_decode_packet(const uint8_t *buf, size_t len,
@@ -264,9 +348,13 @@ static inline IlitekPacketStatus ilitek_decode_packet(const uint8_t *buf, size_t
     return kIlitekPktOk;
 }
 
-// Build a parallel multi-touch HID input report from a decoded frame.
-// Returns 1 if a report should be emitted (any active contact OR a lift
-// transition from previously-active contacts), 0 if idle->idle no-op.
+// Build a parallel multi-touch HID input report (Report ID 1) from a decoded frame.
+// Returns 1 if a report should be emitted (any active contact OR a lift transition),
+// 0 on idle->idle no-op.
+// Guarantees:
+//   - Normalized 0..32767 coordinates
+//   - Touch Valid (0x47) = 1 on every active (0x07) and just-lifted (0x02) contact
+//   - Zero shared contactId=0 across any of the 10 slots (unused slots get 16..25)
 static inline int ilitek_tracker_update(IlitekContactTracker *tr,
                                         const IlitekTouchFrame *frame,
                                         IlitekHidReport *report) {
@@ -283,34 +371,49 @@ static inline int ilitek_tracker_update(IlitekContactTracker *tr,
     memset(report, 0, sizeof(*report));
     report->reportId = kIlitekHidReportId;
     uint8_t count = 0u;
-    // Emit every active slot (Tip=1, InRange=1) AND every just-lifted slot
-    // (Tip=0, InRange=0 with its last coordinates) so IOHIDEventDriver sees
-    // explicit lift transitions without ghost fingers.
+
+    // Emit lifted contacts first (Tip=0, TouchValid=1, InRange=0) at their last
+    // normalized coordinates, then continuing/new active contacts (Tip=1, TouchValid=1,
+    // InRange=1). Matches upstream UniXNU NativeHidInput.cpp order.
     for (unsigned i = 0u; i < kIlitekMaxPoints; ++i) {
         const uint16_t bit = (uint16_t)(1u << i);
-        if (curMask & bit) {
-            report->slots[count].flags = 0x03u;  // Tip Switch | In Range
+        if ((prevMask & bit) && !(curMask & bit)) {
+            report->slots[count].flags = kHidFlagLift;
             report->slots[count].contactId = (uint8_t)(i + 1u);
-            report->slots[count].x = frame->slots[i].x;
-            report->slots[count].y = frame->slots[i].y;
-            tr->lastX[i] = frame->slots[i].x;
-            tr->lastY[i] = frame->slots[i].y;
-            count++;
-        } else if (prevMask & bit) {
-            report->slots[count].flags = 0x00u;  // Lifted (Tip=0, InRange=0)
-            report->slots[count].contactId = (uint8_t)(i + 1u);
-            report->slots[count].x = tr->lastX[i];
-            report->slots[count].y = tr->lastY[i];
+            report->slots[count].x = tr->lastNormX[i];
+            report->slots[count].y = tr->lastNormY[i];
             count++;
         }
     }
+    for (unsigned i = 0u; i < kIlitekMaxPoints && count < kIlitekMaxPoints; ++i) {
+        const uint16_t bit = (uint16_t)(1u << i);
+        if (curMask & bit) {
+            const uint16_t nx = ilitek_norm_coord(frame->slots[i].x, kCpday11DisplayWidth);
+            const uint16_t ny = ilitek_norm_coord(frame->slots[i].y, kCpday11DisplayHeight);
+            report->slots[count].flags = kHidFlagDown;
+            report->slots[count].contactId = (uint8_t)(i + 1u);
+            report->slots[count].x = nx;
+            report->slots[count].y = ny;
+            tr->lastNormX[i] = nx;
+            tr->lastNormY[i] = ny;
+            count++;
+        }
+    }
+    // Assign distinct non-zero Contact Identifiers (16..25) to all unused slots so
+    // IOHIDEventDriver never observes colliding contactId=0 transducers.
+    for (unsigned k = count; k < kIlitekMaxPoints; ++k) {
+        report->slots[k].flags = 0x00u;
+        report->slots[k].contactId = (uint8_t)(16u + k);
+        report->slots[k].x = 0u;
+        report->slots[k].y = 0u;
+    }
+
     report->contactCount = count;
     tr->prevActiveMask = curMask;
     return count > 0u ? 1 : 0;
 }
 
-// Emit an explicit all-lifted report if any contact is currently held down
-// (used on stop() or consecutive I2C errors so touches never stick).
+// Emit an explicit all-lifted report if any contact is currently held down.
 static inline int ilitek_tracker_release_all(IlitekContactTracker *tr,
                                              IlitekHidReport *report) {
     if (!tr || !report || tr->prevActiveMask == 0u) {
@@ -323,39 +426,46 @@ static inline int ilitek_tracker_release_all(IlitekContactTracker *tr,
 }
 
 // Single-finger logical collection macro for the 10-slot parallel Touch Screen
-// USB HID Report Descriptor (720x1158 logical coordinates: X=0..719, Y=0..1157).
+// USB HID Report Descriptor (0..32767 normalized coordinates, Tip + Touch Valid + In Range).
 #define ILITEK_HID_FINGER_COLLECTION \
     0x05u, 0x0Du,             /* Usage Page (Digitizers) */ \
     0x09u, 0x22u,             /* Usage (Finger) */ \
     0xA1u, 0x02u,             /* Collection (Logical) */ \
       0x09u, 0x42u,           /*   Usage (Tip Switch) */ \
+      0x09u, 0x47u,           /*   Usage (Touch Valid / Confidence) */ \
       0x09u, 0x32u,           /*   Usage (In Range) */ \
       0x15u, 0x00u,           /*   Logical Minimum (0) */ \
       0x25u, 0x01u,           /*   Logical Maximum (1) */ \
       0x75u, 0x01u,           /*   Report Size (1) */ \
-      0x95u, 0x02u,           /*   Report Count (2) */ \
+      0x95u, 0x03u,           /*   Report Count (3) */ \
       0x81u, 0x02u,           /*   Input (Data, Var, Abs) */ \
-      0x75u, 0x06u,           /*   Report Size (6) - padding */ \
+      0x75u, 0x05u,           /*   Report Size (5) - padding */ \
       0x95u, 0x01u,           /*   Report Count (1) */ \
       0x81u, 0x03u,           /*   Input (Const, Var, Abs) */ \
       0x09u, 0x51u,           /*   Usage (Contact Identifier) */ \
-      0x25u, 0x0Au,           /*   Logical Maximum (10) */ \
+      0x15u, 0x00u,           /*   Logical Minimum (0) */ \
+      0x26u, 0xFFu, 0x00u,    /*   Logical Maximum (255) */ \
       0x75u, 0x08u,           /*   Report Size (8) */ \
       0x95u, 0x01u,           /*   Report Count (1) */ \
       0x81u, 0x02u,           /*   Input (Data, Var, Abs) */ \
       0x05u, 0x01u,           /*   Usage Page (Generic Desktop) */ \
       0x09u, 0x30u,           /*   Usage (X) */ \
       0x15u, 0x00u,           /*   Logical Minimum (0) */ \
-      0x26u, 0xCFu, 0x02u,    /*   Logical Maximum (719 = 0x02CF) */ \
+      0x26u, 0xFFu, 0x7Fu,    /*   Logical Maximum (32767 = 0x7FFF) */ \
       0x75u, 0x10u,           /*   Report Size (16) */ \
       0x95u, 0x01u,           /*   Report Count (1) */ \
       0x81u, 0x02u,           /*   Input (Data, Var, Abs) */ \
       0x09u, 0x31u,           /*   Usage (Y) */ \
-      0x26u, 0x85u, 0x04u,    /*   Logical Maximum (1157 = 0x0485) */ \
       0x81u, 0x02u,           /*   Input (Data, Var, Abs) */ \
     0xC0u                     /* End Collection */
 
+// Combined Touch Screen (Report ID 1) + Consumer Control (Report ID 2) descriptor.
+// With Transport="FIFO" and HIDDefaultBehavior=true, Consumer Control (0x0C/0x01)
+// matches 21H461's in-kernel IOHIDEventDriver ("Peppy Touch Display") immediately
+// without IOMatchDefer (under dk=0), while Touch Screen (0x0D/0x04) stays primary
+// for backboardd digitizer classification.
 static const uint8_t kIlitekHidReportDescriptor[] = {
+    // --- Report ID 1: 10-Finger Touch Screen (0x0D/0x04) ---
     0x05u, 0x0Du,             // Usage Page (Digitizers)
     0x09u, 0x04u,             // Usage (Touch Screen)
     0xA1u, 0x01u,             // Collection (Application)
@@ -373,15 +483,35 @@ static const uint8_t kIlitekHidReportDescriptor[] = {
       0x05u, 0x0Du,           // Usage Page (Digitizers)
       0x09u, 0x54u,           // Usage (Contact Count)
       0x15u, 0x00u,           // Logical Minimum (0)
-      0x25u, 0x0Au,           // Logical Maximum (10)
+      0x26u, 0xFFu, 0x00u,    // Logical Maximum (255)
       0x75u, 0x08u,           // Report Size (8)
       0x95u, 0x01u,           // Report Count (1)
       0x81u, 0x02u,           // Input (Data, Var, Abs)
+    0xC0u,                    // End Collection
+
+    // --- Report ID 2: Consumer Control (0x0C/0x01) Physical Buttons ---
+    0x05u, 0x0Cu,             // Usage Page (Consumer)
+    0x09u, 0x01u,             // Usage (Consumer Control)
+    0xA1u, 0x01u,             // Collection (Application)
+      0x85u, kIlitekHidButtonReportId, // Report ID (2)
+      0x09u, 0x40u,           //   Usage (Menu / Apple Home Button) - bit 0
+      0x09u, 0x30u,           //   Usage (Power)                    - bit 1
+      0x09u, 0xE9u,           //   Usage (Volume Increment)         - bit 2
+      0x09u, 0xEAu,           //   Usage (Volume Decrement)         - bit 3
+      0x15u, 0x00u,           //   Logical Minimum (0)
+      0x25u, 0x01u,           //   Logical Maximum (1)
+      0x75u, 0x01u,           /*   Report Size (1) */
+      0x95u, 0x04u,           /*   Report Count (4) */
+      0x81u, 0x02u,           /*   Input (Data, Var, Abs) */
+      0x75u, 0x04u,           /*   Report Size (4) - padding */
+      0x95u, 0x01u,           /*   Report Count (1) */
+      0x81u, 0x03u,           /*   Input (Const, Var, Abs) */
     0xC0u                     // End Collection
 };
 
 #ifdef __cplusplus
 static_assert(sizeof(IlitekHidSlot) == 6u, "HID finger slot must be 6 bytes");
 static_assert(sizeof(IlitekHidReport) == 62u, "HID touch report must be 62 bytes");
+static_assert(sizeof(IlitekHidButtonReport) == 2u, "HID button report must be 2 bytes");
 }  // namespace native_ilitek
 #endif
