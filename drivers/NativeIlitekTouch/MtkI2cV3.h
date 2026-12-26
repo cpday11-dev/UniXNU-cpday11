@@ -38,6 +38,8 @@ static constexpr uint64_t kPioPhysBase        = 0x10005000ULL;
 static constexpr uint64_t kPioPhysSize        = 0x1000ULL;
 static constexpr uint64_t kEintPhysBase       = 0x1000B000ULL;
 static constexpr uint64_t kEintPhysSize       = 0x1000ULL;
+static constexpr uint64_t kApmixedPhysBase    = 0x1000C000ULL;
+static constexpr uint64_t kApmixedPhysSize    = 0x1000ULL;
 static constexpr uint64_t kKeypadPhysBase     = 0x10010000ULL;
 static constexpr uint64_t kKeypadPhysSize     = 0x1000ULL;
 static constexpr uint64_t kPwrapPhysBase      = 0x10026000ULL;
@@ -48,6 +50,10 @@ static constexpr uint64_t kIocfgBlPhysBase    = 0x11E60000ULL;
 static constexpr uint64_t kIocfgBlPhysSize    = 0x1000ULL;
 static constexpr uint64_t kIocfgRtPhysBase    = 0x11EA0000ULL;
 static constexpr uint64_t kIocfgRtPhysSize    = 0x1000ULL;
+
+// apmixedsys@1000C000 PLL status registers (clk-mt6789-apmixed.c:59-63).
+static constexpr uint32_t kApmixedUnivPllCon0 = 0x0308u;
+static constexpr uint32_t kApmixedMainPllCon0 = 0x0340u;
 
 // topckgen@10000000 CLK_TOP_I2C_SEL (CLK_CFG_10 @ 0xB0, CLR @ 0xB8 b15, UPDATE1 @ 0x08 b10).
 // Parents (clk-mt6789-topckgen.c): 0=26.0 MHz, 1=68.25 MHz, 2=124.8 MHz.
@@ -67,9 +73,11 @@ static constexpr uint32_t kImpIicWBitI2c0     = 1u << 0;
 
 // infracfg_ao@10001000 active-low clock gates for I2C pseudo & APDMA.
 static constexpr uint32_t kInfra0CgClr        = 0x0084u;
+static constexpr uint32_t kInfra0CgSta        = 0x0090u;
 static constexpr uint32_t kInfra0BitI2cPseudo = 1u << 11;
 static constexpr uint32_t kInfra0BitApDmaPsdo = 1u << 12;
 static constexpr uint32_t kInfra5CgClr        = 0x00D4u;
+static constexpr uint32_t kInfra5CgSta        = 0x00D8u;
 static constexpr uint32_t kInfra5BitApDma     = 1u << 31;
 
 // pio@10005000 registers (SET = +0x4, CLR = +0x8).
@@ -81,8 +89,10 @@ static constexpr uint32_t kPioDir4            = 0x0040u;  // GPIO 128..159 (GPIO
 static constexpr uint32_t kPioDir4Set         = 0x0044u;
 static constexpr uint32_t kPioDout4           = 0x0140u;
 static constexpr uint32_t kPioDout4Set        = 0x0144u;
+static constexpr uint32_t kPioDout4Clr        = 0x0148u;
 static constexpr uint32_t kPioDin0            = 0x0200u;  // GPIO9 = b9
 static constexpr uint32_t kPioDin1            = 0x0210u;  // GPIO43 = b11
+static constexpr uint32_t kPioDin4            = 0x0240u;  // GPIO130 = b2, GPIO131 = b3, GPIO152 = b24
 static constexpr uint32_t kPioMode1           = 0x0310u;  // GPIO9 = [7:4]
 static constexpr uint32_t kPioMode1Clr        = 0x0318u;
 static constexpr uint32_t kPioMode5           = 0x0350u;  // GPIO43 = [15:12]
@@ -95,13 +105,17 @@ static constexpr uint32_t kPioMode19Clr       = 0x0438u;
 
 static constexpr uint32_t kGpioTouchIntBit    = 1u << 9;   // GPIO9
 static constexpr uint32_t kGpioActionKeyBit   = 1u << 11;  // GPIO43 (in bank 1)
+static constexpr uint32_t kGpioScl0Bit        = 1u << 2;   // GPIO130 (in bank 4)
+static constexpr uint32_t kGpioSda0Bit        = 1u << 3;   // GPIO131 (in bank 4)
 static constexpr uint32_t kGpioTouchRstBit    = 1u << 24;  // GPIO152 (in bank 4)
 
 // iocfg_lm@11e20000 (GPIO130 SCL0, GPIO131 SDA0).
+static constexpr uint32_t kIocfgLmDrv         = 0x0040u;  // [11:9] (130), [26:24] (131)
 static constexpr uint32_t kIocfgLmIes130      = 0x00D0u;  // b29
 static constexpr uint32_t kIocfgLmIes131      = 0x00E0u;  // b3
 static constexpr uint32_t kIocfgLmPd          = 0x0100u;  // b17 (130), b23 (131)
 static constexpr uint32_t kIocfgLmPu          = 0x0140u;  // b17 (130), b23 (131)
+static constexpr uint32_t kIocfgLmRsel        = 0x01D0u;  // [2:0] (130), [17:15] (131)
 static constexpr uint32_t kIocfgLmSmt130      = 0x01E0u;  // b27
 static constexpr uint32_t kIocfgLmSmt131      = 0x01F0u;  // b0
 
@@ -120,12 +134,18 @@ static constexpr uint32_t kIocfgBlSmt43       = 0x00D0u;  // b10
 // eint@1000b000 (Port 0: EINT 0..31; EINT9 = BIT(9) = 0x200).
 static constexpr uint32_t kEintSta            = 0x0000u;
 static constexpr uint32_t kEintAck            = 0x0040u;
+static constexpr uint32_t kEintMask           = 0x0080u;
 static constexpr uint32_t kEintMaskSet        = 0x00C0u;
 static constexpr uint32_t kEintMaskClr        = 0x0100u;
+static constexpr uint32_t kEintSens           = 0x0140u;
 static constexpr uint32_t kEintSensClr        = 0x01C0u;  // 0 = edge triggered
+static constexpr uint32_t kEintPol            = 0x0300u;
 static constexpr uint32_t kEintPolClr         = 0x0380u;  // 0 = falling edge
 static constexpr uint32_t kEintDomEn          = 0x0400u;
+static constexpr uint32_t kEintDbncCtrl9      = 0x0508u;  // EINT9 = (9/4)*4 = +8, byte (9%4)=1
+static constexpr uint32_t kEintDbncClr9       = 0x0708u;
 static constexpr uint32_t kEint9Bit           = 1u << 9;
+static constexpr uint32_t kEint9DbncMask      = 0xFFu << 8;
 
 // keypad@10010000 (Volume Up = KP_MEM1 bit 0, active-low).
 static constexpr uint32_t kKpMem1             = 0x0004u;
@@ -256,7 +276,10 @@ static constexpr uint32_t kDmaHardRst         = 0x0002u;
 static constexpr uint32_t kDmaHandshakeRst    = 0x0004u;
 
 static constexpr uint64_t kMaxDmaPhysAddr     = (1ULL << 36) - 1ULL;
+static constexpr uint64_t kMaxDma32AlignedMask = 0x00000000FFFFF000ULL;
+static constexpr uint64_t kMaxDma36AlignedMask = 0x0000000FFFFFF000ULL;
 static constexpr uint32_t kMaxTransferBytes   = 256u;
+static constexpr uint32_t kMaxPioBytes        = 16u;
 
 static inline uint16_t read16(volatile uint8_t *base, uint32_t off) {
     uint16_t v = *reinterpret_cast<volatile uint16_t *>(base + off);
@@ -313,6 +336,7 @@ struct Controller {
     volatile uint8_t *iocfgBl = nullptr;
     volatile uint8_t *iocfgRt = nullptr;
     volatile uint8_t *eint = nullptr;
+    volatile uint8_t *apmixed = nullptr;
     volatile uint8_t *keypad = nullptr;
     volatile uint8_t *pwrap = nullptr;
 
@@ -323,8 +347,14 @@ struct Controller {
     uint16_t savedSdaTiming = 0u;
     uint16_t savedHs = 0u;
 
+    uint32_t preDir4 = 0u;
+    uint32_t preDout4 = 0u;
+    uint32_t preDin4 = 0u;
+    uint32_t preClkCfg10 = 0u;
+
     uint16_t lastIntrStat = 0u;
     uint16_t lastDebugStat = 0u;
+    uint16_t lastFifoStat = 0u;
     uint32_t lastDmaEn = 0u;
 
     void (*delayUs)(uint32_t us) = nullptr;
@@ -335,6 +365,10 @@ struct Controller {
     // and touch/action pins uninitialized.
     void configurePins() {
         if (pio) {
+            preDir4 = read32(pio, kPioDir4);
+            preDout4 = read32(pio, kPioDout4);
+            preDin4 = read32(pio, kPioDin4);
+
             // GPIO130 (bits [11:8]) = func 1 (SCL0), GPIO131 (bits [15:12]) = func 1 (SDA0).
             write32(pio, kPioMode16Clr, 0x0000FF00u);
             write32(pio, kPioMode16Set, 0x00001100u);
@@ -379,14 +413,26 @@ struct Controller {
         if (delayUs) delayUs(50u);
     }
 
+    // Opt-in hard reset pulse on GPIO152 (active-low TP_RST_N, NEVER touches
+    // DSI panel GPIO85). Only called when bootarg ilitek-rst-pulse=1 is set.
+    void pulseTouchReset() {
+        if (!pio) return;
+        write32(pio, kPioMode19Clr, 0x0000000Fu);
+        write32(pio, kPioDir4Set, kGpioTouchRstBit);
+        write32(pio, kPioDout4Clr, kGpioTouchRstBit);
+        if (delayUs) delayUs(10000u);  // 10 ms low pulse
+        write32(pio, kPioDout4Set, kGpioTouchRstBit);
+    }
+
     // Configure EINT9 (GPIO9) as a falling-edge hardware latch in eint@1000B000.
     // GIC SPI 244 stays masked; EINT_STA bit 9 latches brief falling edges for polling.
     void configureEint9Latch() {
         if (!eint) return;
         write32(eint, kEintMaskSet, kEint9Bit);
+        write32(eint, kEintDbncClr9, kEint9DbncMask);  // clear any POR/LK debounce on EINT9
         rmw32(eint, kEintDomEn, 0u, kEint9Bit);
-        write32(eint, kEintSensClr, kEint9Bit);  // edge triggered
-        write32(eint, kEintPolClr, kEint9Bit);   // falling edge
+        write32(eint, kEintSensClr, kEint9Bit);        // edge triggered
+        write32(eint, kEintPolClr, kEint9Bit);         // falling edge
         write32(eint, kEintAck, kEint9Bit);
         write32(eint, kEintMaskClr, kEint9Bit);
     }
@@ -404,9 +450,14 @@ struct Controller {
         return true;
     }
 
+    // Ungate topckgen I2C mux (forcing sel=0 -> 26 MHz XO, which is always-on
+    // unlike UNIVPLL @ 0x1000C308 that is not PLL_AO), infra_ao I2C/APDMA gates,
+    // and imp_iic_wrap_w I2C0 gate.
     void ungateClocks() {
         if (topckgen) {
-            write32(topckgen, kTopClkCfg10Clr, kTopClkCfg10I2cPd);
+            preClkCfg10 = read32(topckgen, kTopClkCfg10);
+            write32(topckgen, kTopClkCfg10Clr,
+                    (kTopClkCfg10SelMask << kTopClkCfg10SelShft) | kTopClkCfg10I2cPd);
             write32(topckgen, kTopClkCfgUpdate1, kTopClkUpd1I2cBit);
         }
         if (infraAo) {
@@ -476,7 +527,8 @@ struct Controller {
                 kCtrlAckErrDetEn | kCtrlClkExtEn | kCtrlDmaEn |
                 kCtrlDmaAckEn | kCtrlAsyncMode);
         write16(i2c, kRegDelayLen, kDelayLenDefault);
-        write16(i2c, kRegDebugCtrl, kDebugReliability | kDebugDmaAckEn);
+        // Note: mainline i2c-mt65xx.c mtk_i2c_init_hw() does NOT touch
+        // OFFSET_DEBUGCTRL (0xE8) for single-message (num==1) transfers.
     }
 
     // Polled single-message DMA read or write.
@@ -532,6 +584,7 @@ struct Controller {
             if (nowUs() >= deadline) {
                 lastIntrStat = stat;
                 lastDebugStat = read16(i2c, kRegDebugStat);
+                lastFifoStat = read16(i2c, kRegFifoStat);
                 lastDmaEn = read32(dma, kDmaEn);
                 write16(i2c, kRegIntrMask, 0u);
                 resetHw();
@@ -541,6 +594,7 @@ struct Controller {
         }
         lastIntrStat = stat;
         lastDebugStat = read16(i2c, kRegDebugStat);
+        lastFifoStat = read16(i2c, kRegFifoStat);
         write16(i2c, kRegIntrMask, 0u);
         write16(i2c, kRegIntrStat, stat);
 
@@ -565,6 +619,71 @@ struct Controller {
         }
         lastDmaEn = dmaEn;
         write32(dma, kDmaIntFlag, 0u);
+        return 0;
+    }
+
+    // Diagnostic non-DMA PIO FIFO single-message transfer (<=16 B) used by
+    // ilitek-diag=1 if DMA probe fails, to distinguish I2C bus/slave vs APDMA.
+    int transferPio(uint8_t addr7, bool isRead, uint8_t *buf,
+                    uint16_t len, uint32_t timeoutUs) {
+        if (!i2c || !buf || !nowUs || len == 0u || len > kMaxPioBytes) {
+            return -22;
+        }
+        const uint16_t savedCtrl = read16(i2c, kRegControl);
+        write16(i2c, kRegControl, static_cast<uint16_t>(kCtrlAckErrDetEn | kCtrlClkExtEn));
+
+        const uint16_t addr8 = (uint16_t)(((uint16_t)addr7 << 1) | (isRead ? 1u : 0u));
+        write16(i2c, kRegSlaveAddr, addr8);
+        write16(i2c, kRegIntrStat, kIntrAll);
+        write16(i2c, kRegFifoAddrClr, kFifoAddrClr);
+        write16(i2c, kRegIntrMask, kIntrAll);
+        write16(i2c, kRegTransferLen, len);
+        write16(i2c, kRegTransacLen, 1u);
+
+        if (!isRead) {
+            for (uint16_t i = 0u; i < len; ++i) {
+                write16(i2c, kRegDataPort, buf[i]);
+            }
+        }
+        write16(i2c, kRegStart, static_cast<uint16_t>(kStartTransac | kRsMulTrig));
+
+        const uint64_t deadline = nowUs() + timeoutUs;
+        uint16_t stat = 0u;
+        while (true) {
+            stat = read16(i2c, kRegIntrStat);
+            if (stat & (kIntrTransacComp | kIntrAckErr | kIntrHsNackErr | kIntrArbLost)) {
+                break;
+            }
+            if (nowUs() >= deadline) {
+                lastIntrStat = stat;
+                lastDebugStat = read16(i2c, kRegDebugStat);
+                lastFifoStat = read16(i2c, kRegFifoStat);
+                write16(i2c, kRegIntrMask, 0u);
+                resetHw();
+                return -110;
+            }
+            if (delayUs) delayUs(20u);
+        }
+        lastIntrStat = stat;
+        lastDebugStat = read16(i2c, kRegDebugStat);
+        lastFifoStat = read16(i2c, kRegFifoStat);
+        write16(i2c, kRegIntrMask, 0u);
+        write16(i2c, kRegIntrStat, stat);
+
+        if (stat & (kIntrAckErr | kIntrHsNackErr)) {
+            resetHw();
+            return -6;
+        }
+        if (stat & kIntrArbLost) {
+            resetHw();
+            return -5;
+        }
+        if (isRead) {
+            for (uint16_t i = 0u; i < len; ++i) {
+                buf[i] = static_cast<uint8_t>(read16(i2c, kRegDataPort) & 0xFFu);
+            }
+        }
+        write16(i2c, kRegControl, savedCtrl);
         return 0;
     }
 

@@ -207,7 +207,7 @@ int main() {
     alignas(4) uint8_t fakeLm[0x200] = {};
     alignas(4) uint8_t fakeBl[0x100] = {};
     alignas(4) uint8_t fakeRt[0x200] = {};
-    alignas(4) uint8_t fakeEint[0x500] = {};
+    alignas(4) uint8_t fakeEint[0x800] = {};
     alignas(4) uint8_t fakeKp[0x100] = {};
     mtk_i2c_v3::Controller ctrl;
     ctrl.i2c = fakeI2c;
@@ -233,20 +233,67 @@ int main() {
     assert(mtk_i2c_v3::read32(fakeRt, mtk_i2c_v3::kIocfgRtSmt9) == (1u << 15));
     assert(mtk_i2c_v3::read32(fakeBl, mtk_i2c_v3::kIocfgBlPu43) == (1u << 23));
 
-    // Non-zero POR TIMING (0x0003) MUST still be overridden by exact 400 kHz tuple!
+    // ungateClocks() must force CLK_CFG_10 sel=0 (26 MHz XO, always on) + clear PDN_I2C
+    // + trigger UPDATE1, and resetHw() must NOT touch OFFSET_DEBUGCTRL (0xE8).
+    mtk_i2c_v3::write32(fakeTop, mtk_i2c_v3::kTopClkCfg10,
+                        (2u << mtk_i2c_v3::kTopClkCfg10SelShft) | mtk_i2c_v3::kTopClkCfg10I2cPd);
+    ctrl.ungateClocks();
+    assert(ctrl.preClkCfg10 == ((2u << mtk_i2c_v3::kTopClkCfg10SelShft) | mtk_i2c_v3::kTopClkCfg10I2cPd));
+    assert(mtk_i2c_v3::read32(fakeTop, mtk_i2c_v3::kTopClkCfg10Clr) ==
+           ((mtk_i2c_v3::kTopClkCfg10SelMask << mtk_i2c_v3::kTopClkCfg10SelShft) | mtk_i2c_v3::kTopClkCfg10I2cPd));
+    assert(mtk_i2c_v3::read32(fakeTop, mtk_i2c_v3::kTopClkCfgUpdate1) == mtk_i2c_v3::kTopClkUpd1I2cBit);
+
+    // Simulate hardware clearing CLK_CFG_10[9:8] to sel=0 -> exact 26 MHz 393.9 kHz tuple!
+    mtk_i2c_v3::write32(fakeTop, mtk_i2c_v3::kTopClkCfg10, 0u);
     mtk_i2c_v3::write16(fakeI2c, mtk_i2c_v3::kRegTiming, 0x0003u);
+    ctrl.captureTiming();
+    assert(ctrl.savedTiming == 0x001Bu && ctrl.savedLtiming == 0x0025u &&
+           ctrl.savedExtConf == 0x1301u && ctrl.savedSdaTiming == 0x100Au);
+
+    // Verify resetHw() leaves OFFSET_DEBUGCTRL (0xE8) untouched (matching i2c-mt65xx.c).
+    mtk_i2c_v3::write16(fakeI2c, mtk_i2c_v3::kRegDebugCtrl, 0x00A5u);
+    ctrl.resetHw();
+    assert(mtk_i2c_v3::read16(fakeI2c, mtk_i2c_v3::kRegDebugCtrl) == 0x00A5u);
+    assert(mtk_i2c_v3::read16(fakeI2c, mtk_i2c_v3::kRegTiming) == 0x001Bu);
+
+    // Non-zero POR TIMING (0x0003) with sel=2 must still select 124.8 MHz 400 kHz tuple.
     mtk_i2c_v3::write32(fakeTop, mtk_i2c_v3::kTopClkCfg10, 2u << mtk_i2c_v3::kTopClkCfg10SelShft);
     ctrl.captureTiming();
     assert(ctrl.savedTiming == 0x0419u && ctrl.savedLtiming == 0x0123u &&
            ctrl.savedExtConf == 0x5801u && ctrl.savedSdaTiming == 0x100Au);
 
+    // EINT9 latch setup must also clear EINT_DBNC_CLR (0x708, 0xFF << 8).
     ctrl.configureEint9Latch();
+    assert(mtk_i2c_v3::read32(fakeEint, mtk_i2c_v3::kEintDbncClr9) == mtk_i2c_v3::kEint9DbncMask);
     assert(mtk_i2c_v3::read32(fakeEint, mtk_i2c_v3::kEintDomEn) == mtk_i2c_v3::kEint9Bit);
     assert(mtk_i2c_v3::read32(fakeEint, mtk_i2c_v3::kEintSensClr) == mtk_i2c_v3::kEint9Bit);
     assert(mtk_i2c_v3::read32(fakeEint, mtk_i2c_v3::kEintPolClr) == mtk_i2c_v3::kEint9Bit);
     mtk_i2c_v3::write32(fakeEint, mtk_i2c_v3::kEintSta, mtk_i2c_v3::kEint9Bit);
     assert(ctrl.consumeEint9Latch() == true);
     assert(mtk_i2c_v3::read32(fakeEint, mtk_i2c_v3::kEintAck) == mtk_i2c_v3::kEint9Bit);
+
+    // Opt-in pulseTouchReset() toggles GPIO152 (DOUT4 CLR then SET) without touching bank 2 (GPIO85).
+    mtk_i2c_v3::write32(fakePio, mtk_i2c_v3::kPioDout4Clr, 0u);
+    mtk_i2c_v3::write32(fakePio, mtk_i2c_v3::kPioDout4Set, 0u);
+    ctrl.pulseTouchReset();
+    assert(mtk_i2c_v3::read32(fakePio, mtk_i2c_v3::kPioDout4Clr) == mtk_i2c_v3::kGpioTouchRstBit);
+    assert(mtk_i2c_v3::read32(fakePio, mtk_i2c_v3::kPioDout4Set) == mtk_i2c_v3::kGpioTouchRstBit);
+
+    // Diagnostic non-DMA PIO transfer: simulate W1C hardware setting TRANSAC_COMP
+    // right as the poll deadline starts (after START is written).
+    static volatile uint8_t *gPioFakeI2c = nullptr;
+    gPioFakeI2c = fakeI2c;
+    ctrl.nowUs = []() -> uint64_t {
+        if (gPioFakeI2c) {
+            mtk_i2c_v3::write16(gPioFakeI2c, mtk_i2c_v3::kRegIntrStat, mtk_i2c_v3::kIntrTransacComp);
+        }
+        return fakeNowUs();
+    };
+    mtk_i2c_v3::write16(fakeI2c, mtk_i2c_v3::kRegDataPort, 0x0029u);
+    uint8_t pioBuf[1] = {0u};
+    assert(ctrl.transferPio(kIlitekI2cAddr, true, pioBuf, 1u, 1000u) == 0);
+    assert(pioBuf[0] == 0x29u);
+    ctrl.nowUs = fakeNowUs;
 
     // Physical button raw sampling (Action Key pressed + VolUp released).
     mtk_i2c_v3::write32(fakePio, mtk_i2c_v3::kPioDin1, 0u);

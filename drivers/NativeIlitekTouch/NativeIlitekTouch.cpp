@@ -28,10 +28,13 @@
 // Boot arguments:
 //   ilitek-touch=0       Disable driver completely (default: 1)
 //   ilitek-poll-ms=N     Workloop poll period in ms, 4..50 (default: 8 -> 125 Hz)
-//   ilitek-eint-latch=0  Disable EINT9 falling-edge gate and poll I2C unconditionally (default: 1)
+//   ilitek-eint-latch=1  Gate I2C reads on EINT9 falling-edge latch (default: 0 = unconditional poll)
 //   ilitek-edge=0        Disable FromEdgeTip (0x800) slot-198 wrapper (default: 1)
 //   ilitek-query-info=0  Skip non-destructive TP_INFO / PANEL_INFO queries (default: 1)
 //   ilitek-buttons=0     Disable physical Consumer Control button polling (default: 1)
+//   ilitek-rst-pulse=1   Opt-in 10 ms active-low GPIO152 touch reset pulse + 200 ms boot wait (default: 0)
+//   ilitek-diag=1        Verbose boot register dump + 1 Hz live console telemetry (default: 0)
+//   ilitek-synth=1       Opt-in single synthetic bottom-up swipe ~25 s after start (default: 0)
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -258,32 +261,63 @@ static IORegistryEntry *findEventDriver(IORegistryEntry *parent, unsigned depth)
     return found;
 }
 
-static bool hasDigitizerPair(IORegistryEntry *entry) {
+static bool hasDigitizerClassification(IORegistryEntry *entry) {
+    if (!entry) {
+        return false;
+    }
     OSObject *pageVal = entry->copyProperty("PrimaryUsagePage");
     OSObject *usageVal = entry->copyProperty("PrimaryUsage");
+    OSObject *builtInVal = entry->copyProperty("Built-In");
+    OSObject *dispIntVal = entry->copyProperty("DisplayIntegrated");
+    OSObject *collVal = entry->copyProperty("DigitizerCollectionDispatch");
     OSNumber *page = OSDynamicCast(OSNumber, pageVal);
     OSNumber *usage = OSDynamicCast(OSNumber, usageVal);
     const bool ok = page && usage &&
                     page->unsigned32BitValue() == 0x0Du &&
-                    usage->unsigned32BitValue() == 0x04u;
+                    usage->unsigned32BitValue() == 0x04u &&
+                    builtInVal == kOSBooleanTrue &&
+                    dispIntVal == kOSBooleanTrue &&
+                    collVal == kOSBooleanTrue;
+    OSSafeReleaseNULL(collVal);
+    OSSafeReleaseNULL(dispIntVal);
+    OSSafeReleaseNULL(builtInVal);
     OSSafeReleaseNULL(usageVal);
     OSSafeReleaseNULL(pageVal);
     return ok;
 }
 
-static void publishDigitizerClassification(IORegistryEntry *driver) {
-    driver->setProperty("Built-In", kOSBooleanTrue);
-    driver->setProperty("DisplayIntegrated", kOSBooleanTrue);
-    driver->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
-    driver->setProperty("PrimaryUsagePage", 0x0Du, 32u);
-    driver->setProperty("PrimaryUsage", 0x04u, 32u);
-    if (IORegistryEntry *iface = driver->getParentEntry(gIOServicePlane)) {
-        iface->setProperty("Built-In", kOSBooleanTrue);
-        iface->setProperty("DisplayIntegrated", kOSBooleanTrue);
-        iface->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
-        iface->setProperty("PrimaryUsagePage", 0x0Du, 32u);
-        iface->setProperty("PrimaryUsage", 0x04u, 32u);
+static void stampDigitizerProps(IORegistryEntry *entry) {
+    if (!entry) {
+        return;
     }
+    entry->setProperty("Built-In", kOSBooleanTrue);
+    entry->setProperty("DisplayIntegrated", kOSBooleanTrue);
+    entry->setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
+    entry->setProperty("PrimaryUsagePage", 0x0Du, 32u);
+    entry->setProperty("PrimaryUsage", 0x04u, 32u);
+}
+
+static void publishDigitizerClassification(IORegistryEntry *driver) {
+    stampDigitizerProps(driver);
+    if (IORegistryEntry *iface = driver->getParentEntry(gIOServicePlane)) {
+        stampDigitizerProps(iface);
+    }
+}
+
+static void stampChildInterfaces(IORegistryEntry *device) {
+    if (!device) {
+        return;
+    }
+    OSIterator *it = device->getChildIterator(gIOServicePlane);
+    if (!it) {
+        return;
+    }
+    while (OSObject *child = it->getNextObject()) {
+        if (IORegistryEntry *entry = OSDynamicCast(IORegistryEntry, child)) {
+            stampDigitizerProps(entry);
+        }
+    }
+    it->release();
 }
 
 }  // namespace
@@ -302,6 +336,7 @@ private:
     IOMemoryMap *iocfgBlMap = nullptr;
     IOMemoryMap *iocfgRtMap = nullptr;
     IOMemoryMap *eintMap = nullptr;
+    IOMemoryMap *apmixedMap = nullptr;
     IOMemoryMap *keypadMap = nullptr;
     IOMemoryMap *pwrapMap = nullptr;
 
@@ -324,15 +359,29 @@ private:
     native_ilitek::IlitekButtonDebouncer buttonDebouncer;
 
     uint32_t pollPeriodMs = kDefaultPollMs;
-    bool eintLatchEnabled = true;
+    bool eintLatchEnabled = false;
     bool edgeHookEnabled = true;
     bool buttonsEnabled = true;
+    bool diagEnabled = false;
+    bool synthEnabled = false;
     bool eventDriverHooked = false;
     bool loggedFirstError = false;
     bool loggedFirstPacket = false;
     bool loggedFirstButton = false;
     uint32_t pollTickCount = 0u;
     uint32_t driverVerifyTicks = 0u;
+    uint32_t eint9HitCount = 0u;
+    uint32_t i2cOkCount = 0u;
+    uint32_t i2cIdleCount = 0u;
+    int lastI2cRc = 0;
+    IOReturn lastHidRc = kIOReturnSuccess;
+    uint8_t lastBtnMask = 0u;
+    uint8_t lastBtnValid = 0u;
+    uint8_t lastRawHead[8] = {};
+    uint16_t lastTouchX = 0u;
+    uint16_t lastTouchY = 0u;
+    uint8_t lastTouchCount = 0u;
+    uint32_t synthStep = 0u;
     IORegistryEntry *classifiedDriver = nullptr;
     volatile uint32_t running = 0u;
 
@@ -341,6 +390,10 @@ private:
     int i2cWrite(const uint8_t *tx, uint16_t len);
     int i2cRead(uint8_t *rx, uint16_t len);
     void queryPanelInfo();
+    void logDiagBootRegs(int tpRc, int panelRc, const uint8_t tpOut[16],
+                         const uint8_t panelOut[8], int pioRc, const uint8_t pioOut[8]);
+    void logDiagPeriodic();
+    void runSynthSwipeIfDue();
     void ensureEventDriverHooked();
     void emitHidReport(const native_ilitek::IlitekHidReport &rep);
     void emitButtonReport(const native_ilitek::IlitekHidButtonReport &rep);
@@ -353,6 +406,7 @@ private:
 
 public:
     IOWorkLoop *getWorkLoop() const override { return workLoop; }
+    bool handleOpen(IOService *client, IOOptionBits options, void *argument) override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     void free() override;
@@ -413,6 +467,7 @@ bool NativeIlitekTouch::mapHardware() {
     iocfgBlMap = mapMmioWindow(mtk_i2c_v3::kIocfgBlPhysBase, mtk_i2c_v3::kIocfgBlPhysSize);
     iocfgRtMap = mapMmioWindow(mtk_i2c_v3::kIocfgRtPhysBase, mtk_i2c_v3::kIocfgRtPhysSize);
     eintMap = mapMmioWindow(mtk_i2c_v3::kEintPhysBase, mtk_i2c_v3::kEintPhysSize);
+    apmixedMap = mapMmioWindow(mtk_i2c_v3::kApmixedPhysBase, mtk_i2c_v3::kApmixedPhysSize);
     keypadMap = mapMmioWindow(mtk_i2c_v3::kKeypadPhysBase, mtk_i2c_v3::kKeypadPhysSize);
     pwrapMap = mapMmioWindow(mtk_i2c_v3::kPwrapPhysBase, mtk_i2c_v3::kPwrapPhysSize);
 
@@ -420,12 +475,17 @@ bool NativeIlitekTouch::mapHardware() {
         return false;
     }
 
-    dmaBounceDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task,
+    // Prefer 4 KiB-aligned <4 GiB DMA buffer (4G_MODE=0) first, falling back to
+    // 4 KiB-aligned 36-bit DMA only if no <4 GiB memory is available.
+    const IOOptionBits dmaOpts =
         static_cast<IOOptionBits>(kIODirectionInOut) |
-            static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
-        kDmaBounceBytes,
-        mtk_i2c_v3::kMaxDmaPhysAddr);
+        static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
+    dmaBounceDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, dmaOpts, kDmaBounceBytes, mtk_i2c_v3::kMaxDma32AlignedMask);
+    if (!dmaBounceDesc) {
+        dmaBounceDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, dmaOpts, kDmaBounceBytes, mtk_i2c_v3::kMaxDma36AlignedMask);
+    }
     if (!dmaBounceDesc) {
         return false;
     }
@@ -478,6 +538,7 @@ bool NativeIlitekTouch::mapHardware() {
     bus.iocfgBl = iocfgBlMap ? reinterpret_cast<volatile uint8_t *>(iocfgBlMap->getVirtualAddress()) : nullptr;
     bus.iocfgRt = iocfgRtMap ? reinterpret_cast<volatile uint8_t *>(iocfgRtMap->getVirtualAddress()) : nullptr;
     bus.eint = eintMap ? reinterpret_cast<volatile uint8_t *>(eintMap->getVirtualAddress()) : nullptr;
+    bus.apmixed = apmixedMap ? reinterpret_cast<volatile uint8_t *>(apmixedMap->getVirtualAddress()) : nullptr;
     bus.keypad = keypadMap ? reinterpret_cast<volatile uint8_t *>(keypadMap->getVirtualAddress()) : nullptr;
     bus.pwrap = pwrapMap ? reinterpret_cast<volatile uint8_t *>(pwrapMap->getVirtualAddress()) : nullptr;
     bus.delayUs = ilitekDelayUs;
@@ -508,6 +569,71 @@ int NativeIlitekTouch::i2cRead(uint8_t *rx, uint16_t len) {
     return rc;
 }
 
+void NativeIlitekTouch::logDiagBootRegs(int tpRc, int panelRc, const uint8_t tpOut[16],
+                                        const uint8_t panelOut[8], int pioRc,
+                                        const uint8_t pioOut[8]) {
+    const uint32_t postClk10 = bus.topckgen ? mtk_i2c_v3::read32(bus.topckgen, mtk_i2c_v3::kTopClkCfg10) : 0u;
+    const uint32_t mainPll = bus.apmixed ? mtk_i2c_v3::read32(bus.apmixed, mtk_i2c_v3::kApmixedMainPllCon0) : 0u;
+    const uint32_t univPll = bus.apmixed ? mtk_i2c_v3::read32(bus.apmixed, mtk_i2c_v3::kApmixedUnivPllCon0) : 0u;
+    const uint32_t infra0Sta = bus.infraAo ? mtk_i2c_v3::read32(bus.infraAo, mtk_i2c_v3::kInfra0CgSta) : 0u;
+    const uint32_t infra5Sta = bus.infraAo ? mtk_i2c_v3::read32(bus.infraAo, mtk_i2c_v3::kInfra5CgSta) : 0u;
+    const uint32_t impSta = bus.impWrap ? mtk_i2c_v3::read32(bus.impWrap, mtk_i2c_v3::kImpIicCgSta) : 0u;
+
+    const uint32_t m1 = bus.pio ? mtk_i2c_v3::read32(bus.pio, mtk_i2c_v3::kPioMode1) : 0u;
+    const uint32_t m16 = bus.pio ? mtk_i2c_v3::read32(bus.pio, mtk_i2c_v3::kPioMode16) : 0u;
+    const uint32_t din0 = bus.pio ? mtk_i2c_v3::read32(bus.pio, mtk_i2c_v3::kPioDin0) : 0u;
+    const uint32_t dir4 = bus.pio ? mtk_i2c_v3::read32(bus.pio, mtk_i2c_v3::kPioDir4) : 0u;
+    const uint32_t dout4 = bus.pio ? mtk_i2c_v3::read32(bus.pio, mtk_i2c_v3::kPioDout4) : 0u;
+    const uint32_t din4 = bus.pio ? mtk_i2c_v3::read32(bus.pio, mtk_i2c_v3::kPioDin4) : 0u;
+
+    const uint32_t lmIes130 = bus.iocfgLm ? mtk_i2c_v3::read32(bus.iocfgLm, mtk_i2c_v3::kIocfgLmIes130) : 0u;
+    const uint32_t lmIes131 = bus.iocfgLm ? mtk_i2c_v3::read32(bus.iocfgLm, mtk_i2c_v3::kIocfgLmIes131) : 0u;
+    const uint32_t lmPu = bus.iocfgLm ? mtk_i2c_v3::read32(bus.iocfgLm, mtk_i2c_v3::kIocfgLmPu) : 0u;
+    const uint32_t lmPd = bus.iocfgLm ? mtk_i2c_v3::read32(bus.iocfgLm, mtk_i2c_v3::kIocfgLmPd) : 0u;
+    const uint32_t lmDrv = bus.iocfgLm ? mtk_i2c_v3::read32(bus.iocfgLm, mtk_i2c_v3::kIocfgLmDrv) : 0u;
+    const uint32_t lmRsel = bus.iocfgLm ? mtk_i2c_v3::read32(bus.iocfgLm, mtk_i2c_v3::kIocfgLmRsel) : 0u;
+
+    const uint32_t eSta = bus.eint ? mtk_i2c_v3::read32(bus.eint, mtk_i2c_v3::kEintSta) : 0u;
+    const uint32_t eMask = bus.eint ? mtk_i2c_v3::read32(bus.eint, mtk_i2c_v3::kEintMask) : 0u;
+    const uint32_t eSens = bus.eint ? mtk_i2c_v3::read32(bus.eint, mtk_i2c_v3::kEintSens) : 0u;
+    const uint32_t ePol = bus.eint ? mtk_i2c_v3::read32(bus.eint, mtk_i2c_v3::kEintPol) : 0u;
+    const uint32_t eDom = bus.eint ? mtk_i2c_v3::read32(bus.eint, mtk_i2c_v3::kEintDomEn) : 0u;
+    const uint32_t eDbnc = bus.eint ? mtk_i2c_v3::read32(bus.eint, mtk_i2c_v3::kEintDbncCtrl9) : 0u;
+
+    IOLog("NativeIlitekTouch[BOOT-CLK]: pre_clk10=0x%x clk10=0x%x mainpll=0x%x univpll=0x%x "
+          "infra0=0x%x infra5=0x%x imp=0x%x\n",
+          bus.preClkCfg10, postClk10, mainPll, univPll, infra0Sta, infra5Sta, impSta);
+    IOLog("NativeIlitekTouch[BOOT-PIN]: rst152_pre=(%u,%u,%u) post=(%u,%u,%u) "
+          "mode16=0x%x scl0=%u sda0=%u mode1=0x%x gpio9=%u\n",
+          (bus.preDir4 & mtk_i2c_v3::kGpioTouchRstBit) ? 1u : 0u,
+          (bus.preDout4 & mtk_i2c_v3::kGpioTouchRstBit) ? 1u : 0u,
+          (bus.preDin4 & mtk_i2c_v3::kGpioTouchRstBit) ? 1u : 0u,
+          (dir4 & mtk_i2c_v3::kGpioTouchRstBit) ? 1u : 0u,
+          (dout4 & mtk_i2c_v3::kGpioTouchRstBit) ? 1u : 0u,
+          (din4 & mtk_i2c_v3::kGpioTouchRstBit) ? 1u : 0u,
+          m16,
+          (din4 & mtk_i2c_v3::kGpioScl0Bit) ? 1u : 0u,
+          (din4 & mtk_i2c_v3::kGpioSda0Bit) ? 1u : 0u,
+          m1,
+          (din0 & mtk_i2c_v3::kGpioTouchIntBit) ? 1u : 0u);
+    IOLog("NativeIlitekTouch[BOOT-IOCFG]: ies=(0x%x,0x%x) pu=0x%x pd=0x%x drv=0x%x rsel=0x%x\n",
+          lmIes130, lmIes131, lmPu, lmPd, lmDrv, lmRsel);
+    IOLog("NativeIlitekTouch[BOOT-EINT9]: sta=0x%x mask=0x%x sens=0x%x pol=0x%x dom=0x%x dbnc=0x%x\n",
+          eSta, eMask, eSens, ePol, eDom, eDbnc);
+    IOLog("NativeIlitekTouch[BOOT-I2C]: dma_pa=0x%llx tp_rc=%d panel_rc=%d pio_rc=%d "
+          "intr=0x%x dbg=0x%x fifo=0x%x dma_en=0x%x\n",
+          static_cast<unsigned long long>(dmaBouncePhys), tpRc, panelRc, pioRc,
+          bus.lastIntrStat, bus.lastDebugStat, bus.lastFifoStat, bus.lastDmaEn);
+    IOLog("NativeIlitekTouch[BOOT-RAW]: tp=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x "
+          "panel=%02x%02x%02x%02x%02x%02x%02x%02x pio=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+          tpOut[0], tpOut[1], tpOut[2], tpOut[3], tpOut[4],
+          tpOut[5], tpOut[6], tpOut[7], tpOut[8], tpOut[9],
+          panelOut[0], panelOut[1], panelOut[2], panelOut[3],
+          panelOut[4], panelOut[5], panelOut[6], panelOut[7],
+          pioOut[0], pioOut[1], pioOut[2], pioOut[3],
+          pioOut[4], pioOut[5], pioOut[6], pioOut[7]);
+}
+
 void NativeIlitekTouch::queryPanelInfo() {
     uint8_t preTp[2] = {native_ilitek::kIlitekCmdPre, native_ilitek::kIlitekCmdGetTpRes};
     uint8_t cmdTp = native_ilitek::kIlitekCmdGetTpRes;
@@ -528,6 +654,7 @@ void NativeIlitekTouch::queryPanelInfo() {
 
     uint8_t cmdPanel = native_ilitek::kIlitekCmdGetPanelInfo;
     uint8_t panelOut[8];
+    memset(panelOut, 0, sizeof(panelOut));
     int panelRc = -1;
     for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
         memset(panelOut, 0, sizeof(panelOut));
@@ -540,6 +667,20 @@ void NativeIlitekTouch::queryPanelInfo() {
             }
         }
         IOSleep(10);
+    }
+
+    // If DMA probe failed in diag mode, run a single non-DMA PIO FIFO probe of
+    // PANEL_INFO (0x29 -> 8 B) to separate I2C bus/slave faults from APDMA faults.
+    int pioRc = 0;
+    uint8_t pioOut[8];
+    memset(pioOut, 0, sizeof(pioOut));
+    if (diagEnabled && tpRc != 0 && panelRc != 0) {
+        uint8_t pioCmd = native_ilitek::kIlitekCmdGetPanelInfo;
+        pioRc = bus.transferPio(native_ilitek::kIlitekI2cAddr, false, &pioCmd, 1u, kI2cTimeoutUs);
+        if (pioRc == 0) {
+            IOSleep(10);
+            pioRc = bus.transferPio(native_ilitek::kIlitekI2cAddr, true, pioOut, sizeof(pioOut), kI2cTimeoutUs);
+        }
     }
 
     const uint32_t clk10 = bus.topckgen ? mtk_i2c_v3::read32(bus.topckgen, mtk_i2c_v3::kTopClkCfg10) : 0u;
@@ -555,25 +696,50 @@ void NativeIlitekTouch::queryPanelInfo() {
           tpRc, panelRc, bus.lastIntrStat, clk10, m16,
           (d4 & mtk_i2c_v3::kGpioTouchRstBit) ? 1u : 0u,
           static_cast<unsigned long long>(dmaBouncePhys), pwrapDone);
+    if (diagEnabled) {
+        logDiagBootRegs(tpRc, panelRc, tpOut, panelOut, pioRc, pioOut);
+    }
+}
+
+bool NativeIlitekTouch::handleOpen(IOService *client, IOOptionBits options, void *argument) {
+    const bool ok = IOHIDDevice::handleOpen(client, options, argument);
+    if (ok) {
+        // Stamp Built-In / DisplayIntegrated / DigitizerCollectionDispatch /
+        // PrimaryUsagePage / PrimaryUsage synchronously on IOHIDInterface AND
+        // IOHIDEventDriver BEFORE IOHIDEventService::start() copies Built-In
+        // from IOHIDInterface and calls registerService() for backboardd.
+        stampChildInterfaces(this);
+        if (client && client->metaCast("IOHIDEventDriver")) {
+            publishDigitizerClassification(client);
+            classifiedDriver = client;
+            if (edgeHookEnabled) {
+                edge_hook::install(client);
+            }
+        }
+    }
+    return ok;
 }
 
 void NativeIlitekTouch::ensureEventDriverHooked() {
     if (eventDriverHooked && driverVerifyTicks >= 8u) {
         return;
     }
+    stampChildInterfaces(this);
     IORegistryEntry *driver = findEventDriver(this, 4u);
     if (!driver) {
         return;
     }
-    if (classifiedDriver != driver || !hasDigitizerPair(driver)) {
+    if (classifiedDriver != driver || !hasDigitizerClassification(driver)) {
         classifiedDriver = driver;
         publishDigitizerClassification(driver);
     }
     if (!eventDriverHooked) {
         const bool hooked = edgeHookEnabled ? edge_hook::install(driver) : false;
+        const bool classified = hasDigitizerClassification(driver);
         eventDriverHooked = true;
         driverVerifyTicks = 0u;
-        IOLog("NativeIlitekTouch: IOHIDEventDriver attached (edge_hook=%u)\n", hooked ? 1u : 0u);
+        IOLog("NativeIlitekTouch: IOHIDEventDriver attached (edge_hook=%u builtin=%u)\n",
+              hooked ? 1u : 0u, classified ? 1u : 0u);
     } else {
         driverVerifyTicks++;
     }
@@ -586,6 +752,7 @@ void NativeIlitekTouch::emitHidReport(const native_ilitek::IlitekHidReport &rep)
     memcpy(reportBuf, &rep, sizeof(rep));
     reportDesc->setLength(sizeof(rep));
     const IOReturn ret = handleReport(reportDesc, 0u /* kIOHIDReportTypeInput */, 0u);
+    lastHidRc = ret;
     if (ret == kIOReturnSuccess) {
         __atomic_fetch_add(&native_ilitek_reports, 1u, __ATOMIC_RELAXED);
     }
@@ -615,19 +782,25 @@ void NativeIlitekTouch::emitButtonReport(const native_ilitek::IlitekHidButtonRep
 }
 
 void NativeIlitekTouch::pollTouch() {
+    // Always observe EINT9 falling-edge latch for telemetry even when
+    // unconditional polling (ilitek-eint-latch=0) is active.
+    const bool latched = bus.consumeEint9Latch();
+    if (latched) {
+        eint9HitCount++;
+    }
+
     // If I2C has never succeeded and has failed 16+ times in a row (e.g. QEMU
-    // virt without MT6789 I2C0 where unmapped MMIO may read 0), back off to
-    // ~2 Hz so the workloop is never hogged by repeated 10 ms timeouts.
-    if (tracker.consecutiveErrors >= 16u && native_ilitek_packets == 0u &&
+    // virt without MT6789 I2C0), back off to ~2 Hz so the workloop is never
+    // hogged by repeated 10 ms timeouts.
+    if (tracker.consecutiveErrors >= 16u && i2cOkCount == 0u &&
         (pollTickCount & 63u) != 0u) {
         return;
     }
 
-    // When EINT9 latch gating is enabled (default), read I2C only when EINT9
-    // latched a falling edge, GPIO9 is currently low, OR contacts are held down
-    // (so finger lifts are never missed even if an edge was missed).
+    // When opt-in EINT9 latch gating is enabled (ilitek-eint-latch=1), read I2C
+    // only when EINT9 latched a falling edge, GPIO9 is currently low, OR
+    // contacts are held down (so finger lifts are never missed).
     if (eintLatchEnabled) {
-        const bool latched = bus.consumeEint9Latch();
         const bool low = bus.isTouchIntLow();
         if (!latched && !low && tracker.prevActiveMask == 0u) {
             return;
@@ -636,6 +809,7 @@ void NativeIlitekTouch::pollTouch() {
 
     uint8_t pkt[native_ilitek::kIlitekDemoLen5B];
     const int rc = i2cRead(pkt, static_cast<uint16_t>(sizeof(pkt)));
+    lastI2cRc = rc;
     if (rc != 0) {
         __atomic_fetch_add(&native_ilitek_i2c_errors, 1u, __ATOMIC_RELAXED);
         if (!loggedFirstError) {
@@ -654,9 +828,21 @@ void NativeIlitekTouch::pollTouch() {
         return;
     }
 
+    // Clear consecutive error counter immediately on any successful I2C transfer
+    // (including idle 0x00 packets) so backoff can never stay latched at 2 Hz.
+    tracker.consecutiveErrors = 0u;
+    i2cOkCount++;
+    if (pkt[0] != 0x00u) {
+        memcpy(lastRawHead, pkt, sizeof(lastRawHead));
+    }
+
     native_ilitek::IlitekTouchFrame frame;
     const native_ilitek::IlitekPacketStatus st =
         native_ilitek::ilitek_decode_packet(pkt, sizeof(pkt), &panelCfg, &frame);
+    if (st == native_ilitek::kIlitekPktIdle) {
+        i2cIdleCount++;
+        return;
+    }
     if (st == native_ilitek::kIlitekPktBadCsum) {
         __atomic_fetch_add(&native_ilitek_csum_errors, 1u, __ATOMIC_RELAXED);
         return;
@@ -667,6 +853,16 @@ void NativeIlitekTouch::pollTouch() {
 
     __atomic_fetch_add(&native_ilitek_packets, 1u, __ATOMIC_RELAXED);
     native_ilitek_contacts_down = frame.activeCount;
+    lastTouchCount = frame.activeCount;
+    if (frame.activeCount > 0u) {
+        for (unsigned i = 0u; i < native_ilitek::kIlitekMaxPoints; ++i) {
+            if (frame.slots[i].active) {
+                lastTouchX = frame.slots[i].x;
+                lastTouchY = frame.slots[i].y;
+                break;
+            }
+        }
+    }
 
     native_ilitek::IlitekHidReport rep;
     if (native_ilitek::ilitek_tracker_update(&tracker, &frame, &rep)) {
@@ -680,10 +876,79 @@ void NativeIlitekTouch::pollButtons() {
     }
     uint8_t validMask = 0u;
     const uint8_t rawPressed = bus.sampleButtons(&validMask);
+    lastBtnMask = rawPressed;
+    lastBtnValid = validMask;
     native_ilitek::IlitekHidButtonReport rep;
     if (native_ilitek::ilitek_button_debouncer_update(&buttonDebouncer, rawPressed, validMask, &rep)) {
         emitButtonReport(rep);
+        if (diagEnabled) {
+            IOLog("NativeIlitekTouch[BTN]: mask=0x%x valid=0x%x raw=0x%x\n",
+                  rep.buttons, validMask, rawPressed);
+        }
     }
+}
+
+void NativeIlitekTouch::logDiagPeriodic() {
+    if (!diagEnabled) {
+        return;
+    }
+    const uint32_t ticksPerSec = (1000u + pollPeriodMs - 1u) / pollPeriodMs;
+    if (ticksPerSec == 0u || (pollTickCount % ticksPerSec) != 0u) {
+        return;
+    }
+    const char g9 = bus.isTouchIntLow() ? 'L' : 'H';
+    IOLog("NativeIlitekTouch[DIAG]: g9=%c e9=%u i2c=(ok=%u idle=%u err=%u rc=%d intr=0x%x dbg=0x%x) "
+          "csum=%u pkts=%u hid=%u(0x%x) btn=%u(0x%x/v=0x%x) edg=(%u,%u,%u,%u) "
+          "raw=%02x%02x%02x%02x%02x%02x%02x%02x xy=(%u,%u,c=%u)\n",
+          g9, eint9HitCount, i2cOkCount, i2cIdleCount,
+          native_ilitek_i2c_errors, lastI2cRc, bus.lastIntrStat, bus.lastDebugStat,
+          native_ilitek_csum_errors, native_ilitek_packets,
+          native_ilitek_reports, static_cast<unsigned>(lastHidRc),
+          native_ilitek_button_reports, lastBtnMask, lastBtnValid,
+          native_ilitek_edge_stats[0], native_ilitek_edge_stats[1],
+          native_ilitek_edge_stats[2], native_ilitek_edge_stats[3],
+          lastRawHead[0], lastRawHead[1], lastRawHead[2], lastRawHead[3],
+          lastRawHead[4], lastRawHead[5], lastRawHead[6], lastRawHead[7],
+          lastTouchX, lastTouchY, lastTouchCount);
+}
+
+void NativeIlitekTouch::runSynthSwipeIfDue() {
+    if (!synthEnabled || !eventDriverHooked || synthStep > 12u) {
+        return;
+    }
+    const uint32_t startTick = (25000u + pollPeriodMs - 1u) / pollPeriodMs;
+    if (pollTickCount < startTick) {
+        return;
+    }
+    // Emit one synthetic bottom-up edge swipe (11 down frames + 1 lift frame)
+    // spaced every 2 ticks (~16 ms) to verify HID -> edge_hook -> backboardd.
+    if (((pollTickCount - startTick) & 1u) != 0u) {
+        return;
+    }
+    native_ilitek::IlitekTouchFrame frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.reportId = native_ilitek::kIlitekDemoId5B;
+    if (synthStep < 11u) {
+        frame.activeCount = 1u;
+        frame.activeMask = 1u;
+        frame.slots[0].active = 1u;
+        frame.slots[0].id = 1u;
+        frame.slots[0].pressure = 64u;
+        frame.slots[0].x = 360u;
+        frame.slots[0].y = static_cast<uint16_t>(1148u - synthStep * 70u);
+    }
+    native_ilitek::IlitekHidReport rep;
+    if (native_ilitek::ilitek_tracker_update(&tracker, &frame, &rep)) {
+        emitHidReport(rep);
+    }
+    if (synthStep == 0u || synthStep == 11u) {
+        IOLog("NativeIlitekTouch[SYNTH]: step=%u y=%u edge=(%u,%u,%u,%u) rc=0x%x\n",
+              synthStep, frame.slots[0].y,
+              native_ilitek_edge_stats[0], native_ilitek_edge_stats[1],
+              native_ilitek_edge_stats[2], native_ilitek_edge_stats[3],
+              static_cast<unsigned>(lastHidRc));
+    }
+    synthStep++;
 }
 
 void NativeIlitekTouch::pollOnce() {
@@ -698,6 +963,8 @@ void NativeIlitekTouch::pollOnce() {
     }
     pollButtons();
     pollTouch();
+    runSynthSwipeIfDue();
+    logDiagPeriodic();
 }
 
 IOReturn NativeIlitekTouch::stopOnWorkLoop(OSObject *owner, void *, void *, void *, void *) {
@@ -750,7 +1017,7 @@ bool NativeIlitekTouch::start(IOService *provider) {
     }
     pollPeriodMs = pollMs;
 
-    uint32_t eintLatch = 1u;
+    uint32_t eintLatch = 0u;
     PE_parse_boot_argn("ilitek-eint-latch", &eintLatch, sizeof(eintLatch));
     eintLatchEnabled = (eintLatch != 0u);
 
@@ -764,6 +1031,17 @@ bool NativeIlitekTouch::start(IOService *provider) {
 
     uint32_t doQuery = 1u;
     PE_parse_boot_argn("ilitek-query-info", &doQuery, sizeof(doQuery));
+
+    uint32_t rstPulse = 0u;
+    PE_parse_boot_argn("ilitek-rst-pulse", &rstPulse, sizeof(rstPulse));
+
+    uint32_t diagEn = 0u;
+    PE_parse_boot_argn("ilitek-diag", &diagEn, sizeof(diagEn));
+    diagEnabled = (diagEn != 0u);
+
+    uint32_t synthEn = 0u;
+    PE_parse_boot_argn("ilitek-synth", &synthEn, sizeof(synthEn));
+    synthEnabled = (synthEn != 0u);
 
     native_ilitek::ilitek_panel_config_default(&panelCfg);
     native_ilitek::ilitek_tracker_reset(&tracker);
@@ -781,6 +1059,21 @@ bool NativeIlitekTouch::start(IOService *provider) {
     bus.captureTiming();
     bus.resetHw();
     bus.configureEint9Latch();
+    if (rstPulse != 0u) {
+        bus.pulseTouchReset();
+    }
+    // Wait 200 ms (ilitek_ts_i2c.c:615 reset_time=200) for IL79505A TDDI v3
+    // MCU flash boot on real silicon whenever GPIO152 was just brought out of
+    // reset/input or an explicit reset pulse was requested. (On QEMU virt
+    // preDir4 reads 0xFFFFFFFF so boot stays fast.)
+    const bool realPio = (bus.pio != nullptr) && (bus.preDir4 != 0xFFFFFFFFu);
+    const bool wasResetLowOrInput =
+        realPio &&
+        (((bus.preDir4 & mtk_i2c_v3::kGpioTouchRstBit) == 0u) ||
+         ((bus.preDout4 & mtk_i2c_v3::kGpioTouchRstBit) == 0u));
+    if (rstPulse != 0u || wasResetLowOrInput) {
+        IOSleep(200);
+    }
     native_ilitek_stage = 3u;
 
     if (doQuery != 0u) {
@@ -824,9 +1117,9 @@ bool NativeIlitekTouch::start(IOService *provider) {
     __atomic_store_n(&running, 1u, __ATOMIC_RELEASE);
     pollTimer->setTimeoutMS(pollPeriodMs);
     native_ilitek_stage = 5u;
-    IOLog("NativeIlitekTouch: started (poll=%ums eint_latch=%u edge=%u buttons=%u)\n",
+    IOLog("NativeIlitekTouch: started (poll=%ums eint_latch=%u edge=%u buttons=%u diag=%u)\n",
           pollPeriodMs, eintLatchEnabled ? 1u : 0u, edgeHookEnabled ? 1u : 0u,
-          buttonsEnabled ? 1u : 0u);
+          buttonsEnabled ? 1u : 0u, diagEnabled ? 1u : 0u);
     return true;
 }
 
@@ -873,6 +1166,7 @@ void NativeIlitekTouch::releaseResources() {
     dmaBouncePhys = 0u;
     OSSafeReleaseNULL(pwrapMap);
     OSSafeReleaseNULL(keypadMap);
+    OSSafeReleaseNULL(apmixedMap);
     OSSafeReleaseNULL(eintMap);
     OSSafeReleaseNULL(iocfgRtMap);
     OSSafeReleaseNULL(iocfgBlMap);
